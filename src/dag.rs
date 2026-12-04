@@ -323,12 +323,18 @@ impl DagEngine {
                     .get(&task_id)
                     .is_some_and(|n| self.workflow_failed_for(n));
 
-                // A different agent (e.g. a reviewer) must never inherit this conversation.
-                let same_agent = unblocked.len() == 1
-                    && self.nodes.get(&task_id).map(|n| &n.task.agent)
-                        == self.nodes.get(&unblocked[0]).map(|n| &n.task.agent);
+                // Other agents must never inherit this conversation, and OpenCode's session model is sticky.
+                let same_agent_and_model = unblocked.len() == 1
+                    && self
+                        .nodes
+                        .get(&task_id)
+                        .map(|n| (&n.task.agent, &n.task.model))
+                        == self
+                            .nodes
+                            .get(&unblocked[0])
+                            .map(|n| (&n.task.agent, &n.task.model));
 
-                if same_agent && !workflow_failed {
+                if same_agent_and_model && !workflow_failed {
                     let next_task_id = unblocked[0].clone();
                     // Pre-assign the session to the next task so tick can detect it.
                     if let Some(next_node) = self.nodes.get_mut(&next_task_id) {
@@ -2846,6 +2852,28 @@ mod tests {
             serde_json::from_str(&dag.process_event("session.idle", "ses_builder", "null"))
                 .unwrap();
         assert!(late["delete_session"].is_null());
+    }
+
+    #[test]
+    fn delete_session_when_single_dependent_has_different_model() {
+        let mut dag = DagEngine::new();
+        let ids = submit_ids(
+            &mut dag,
+            serde_json::json!([
+                {"agent": "builder", "prompt": "build", "depends_on": [], "model": "openai/x"},
+                {"agent": "builder", "prompt": "next", "depends_on": [0]},
+            ]),
+        );
+
+        dag.tick();
+        assert!(dag.task_started(&ids[0], "ses_model"));
+        let result: serde_json::Value =
+            serde_json::from_str(&dag.process_event("session.idle", "ses_model", "null")).unwrap();
+
+        assert_eq!(result["delete_session"], "ses_model");
+        assert!(result.get("reuse_session").is_none());
+        let next: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[1])).unwrap();
+        assert!(next["session_id"].is_null());
     }
 
     #[test]
