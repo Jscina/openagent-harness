@@ -155,6 +155,10 @@ impl DagEngine {
 
     /// Mark all unblocked Pending tasks as Running; return them as JSON.
     ///
+    /// Pending tasks whose workflow is `Failed` (by a task failure or a blocked
+    /// review) are skipped and stay Pending, so independent branches stop too.
+    /// Tasks without a workflow are unaffected.
+    ///
     /// Returns JSON `[{id, prompt, model, agent, existing_session_id?}, ...]`.
     /// When a task has a pre-assigned `session_id` (from session reuse), the
     /// plugin must skip `createSession` and use `existing_session_id` directly.
@@ -163,6 +167,7 @@ impl DagEngine {
             .nodes
             .iter()
             .filter(|(_, n)| matches!(n.task.status, TaskStatus::Pending))
+            .filter(|(_, n)| !self.workflow_failed_for(n))
             .filter(|(_, n)| {
                 n.depends_on.iter().all(|dep_id| {
                     self.nodes
@@ -312,7 +317,13 @@ impl DagEngine {
                     .map(|(id, _)| id.clone())
                     .collect();
 
-                if unblocked.len() == 1 {
+                // tick() never starts tasks of a failed workflow, so a reused session would leak.
+                let workflow_failed = self
+                    .nodes
+                    .get(&task_id)
+                    .is_some_and(|n| self.workflow_failed_for(n));
+
+                if unblocked.len() == 1 && !workflow_failed {
                     let next_task_id = unblocked[0].clone();
                     // Pre-assign the session to the next task so tick can detect it.
                     if let Some(next_node) = self.nodes.get_mut(&next_task_id) {
@@ -624,7 +635,15 @@ impl DagEngine {
 
     /// Store a `ReviewFeedback` on a completed task.
     ///
-    /// Returns JSON `{task_id, review_status, stored: true}` or an error string.
+    /// A `blocked` review on a task whose workflow is `Running` fails that
+    /// workflow with `task_id` = the reviewed task and reason
+    /// `"review blocked: <summary>"`. `approved` and `requested_changes` are
+    /// never fatal, and a review on a task whose workflow is not `Running` is
+    /// stored without changing the workflow status. Pending and Running tasks
+    /// keep their status; `tick()` stops starting tasks of a failed workflow.
+    ///
+    /// Returns JSON `{task_id, review_status, stored: true, workflow_failed,
+    /// notifications}` or an error string.
     pub fn submit_review(&mut self, task_id: &str, review_json: &str) -> Result<String, String> {
         let review: crate::types::ReviewFeedback =
             serde_json::from_str(review_json).map_err(|e| format!("invalid review JSON: {e}"))?;
@@ -646,14 +665,41 @@ impl DagEngine {
             .and_then(|v| v.as_str().map(|s| s.to_string()))
             .unwrap_or_else(|| "unknown".to_string());
 
+        let blocked_reason = matches!(review.status, crate::types::ReviewStatus::Blocked)
+            .then(|| format!("review blocked: {}", review.summary));
+        let workflow_id = node.workflow_id.clone();
         node.task.review = Some(review);
+
+        let mut notifications: Vec<Notification> = Vec::new();
+        let mut workflow_failed = false;
+        if let (Some(reason), Some(wf_id)) = (blocked_reason, workflow_id)
+            && let Some(wf) = self.workflows.get_mut(&wf_id)
+            && matches!(wf.status, WorkflowStatus::Running)
+        {
+            wf.status = WorkflowStatus::Failed {
+                task_id: task_id.to_string(),
+                reason,
+            };
+            let status = Some(wf.status.clone());
+            self.push_workflow_notification(&status, &mut notifications);
+            workflow_failed = true;
+        }
 
         Ok(serde_json::json!({
             "task_id": task_id,
             "review_status": status_str,
-            "stored": true
+            "stored": true,
+            "workflow_failed": workflow_failed,
+            "notifications": notifications
         })
         .to_string())
+    }
+
+    fn workflow_failed_for(&self, node: &Node) -> bool {
+        node.workflow_id
+            .as_ref()
+            .and_then(|id| self.workflows.get(id))
+            .is_some_and(|wf| matches!(wf.status, WorkflowStatus::Failed { .. }))
     }
 
     /// Append one task to an in-progress plan draft, creating the draft if needed.
@@ -2207,6 +2253,210 @@ mod tests {
             serde_json::from_str(&dag.submit_review(&builder_task_id, review_json).unwrap())
                 .unwrap();
         assert_eq!(ok_resp["stored"], true);
+    }
+
+    fn review_json(status: &str, summary: &str) -> String {
+        serde_json::json!({
+            "status": status,
+            "reviewer_task_id": "reviewer-1",
+            "summary": summary,
+        })
+        .to_string()
+    }
+
+    fn workflow_status(dag: &DagEngine, wf_id: &str) -> serde_json::Value {
+        let wf: serde_json::Value = serde_json::from_str(&dag.get_workflow(wf_id)).unwrap();
+        wf["status"].clone()
+    }
+
+    fn review_chain(dag: &mut DagEngine) -> (String, Vec<String>) {
+        let tasks = serde_json::json!([
+            {"agent": "builder", "prompt": "build", "depends_on": []},
+            {"agent": "consultant", "prompt": "review", "depends_on": [0]},
+            {"agent": "builder", "prompt": "follow up", "depends_on": [1]},
+        ]);
+        let resp: serde_json::Value =
+            serde_json::from_str(&dag.submit_workflow(&tasks.to_string()).unwrap()).unwrap();
+        let wf_id = resp["workflow_id"].as_str().unwrap().to_string();
+        let ids: Vec<String> = resp["task_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        dag.tick();
+        start_and_finish(dag, &ids[0], "ses_build");
+        let started: serde_json::Value = serde_json::from_str(&dag.tick()).unwrap();
+        assert_eq!(started[0]["id"], ids[1].as_str());
+        assert_eq!(started[0]["existing_session_id"], "ses_build");
+        (wf_id, ids)
+    }
+
+    #[test]
+    fn blocked_review_fails_running_workflow() {
+        let mut dag = DagEngine::new();
+        let (wf_id, ids) = review_chain(&mut dag);
+
+        let resp: serde_json::Value = serde_json::from_str(
+            &dag.submit_review(&ids[0], &review_json("blocked", "missing tests"))
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(resp["task_id"], ids[0].as_str());
+        assert_eq!(resp["review_status"], "blocked");
+        assert_eq!(resp["stored"], true);
+        assert_eq!(resp["workflow_failed"], true);
+        let notes = resp["notifications"].as_array().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].to_string().contains("Workflow failed"));
+        assert!(
+            notes[0]
+                .to_string()
+                .contains("review blocked: missing tests")
+        );
+
+        let status = workflow_status(&dag, &wf_id);
+        assert_eq!(status["type"], "failed");
+        assert_eq!(status["task_id"], ids[0].as_str());
+        let reason = status["reason"].as_str().unwrap();
+        assert!(reason.starts_with("review blocked: "), "reason: {reason}");
+        assert!(reason.contains("missing tests"), "reason: {reason}");
+
+        let reviewed: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[0])).unwrap();
+        assert_eq!(reviewed["review"]["status"], "blocked");
+        let reviewer: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[1])).unwrap();
+        assert_eq!(reviewer["status"]["type"], "running");
+        let pending: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[2])).unwrap();
+        assert_eq!(pending["status"]["type"], "pending");
+    }
+
+    #[test]
+    fn requested_changes_and_approved_reviews_do_not_fail_workflow() {
+        for status in ["requested_changes", "approved"] {
+            let mut dag = DagEngine::new();
+            let (wf_id, ids) = review_chain(&mut dag);
+
+            let resp: serde_json::Value = serde_json::from_str(
+                &dag.submit_review(&ids[0], &review_json(status, "notes"))
+                    .unwrap(),
+            )
+            .unwrap();
+
+            assert_eq!(resp["task_id"], ids[0].as_str());
+            assert_eq!(resp["review_status"], status);
+            assert_eq!(resp["stored"], true);
+            assert_eq!(resp["workflow_failed"], false);
+            assert_eq!(resp["notifications"].as_array().unwrap().len(), 0);
+            assert_eq!(workflow_status(&dag, &wf_id)["type"], "running", "{status}");
+        }
+    }
+
+    #[test]
+    fn blocked_review_on_non_running_workflow_is_stored_without_status_change() {
+        let mut dag = DagEngine::new();
+        let resp: serde_json::Value = serde_json::from_str(
+            &dag.submit_workflow(
+                &serde_json::json!([{"agent": "a", "prompt": "p", "depends_on": []}]).to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let done_wf = resp["workflow_id"].as_str().unwrap().to_string();
+        let done_id = resp["task_ids"][0].as_str().unwrap().to_string();
+        dag.tick();
+        start_and_finish(&mut dag, &done_id, "ses_done");
+        assert_eq!(workflow_status(&dag, &done_wf)["type"], "done");
+
+        let resp: serde_json::Value = serde_json::from_str(
+            &dag.submit_review(&done_id, &review_json("blocked", "late"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp["stored"], true);
+        assert_eq!(resp["workflow_failed"], false);
+        assert_eq!(resp["notifications"].as_array().unwrap().len(), 0);
+        assert_eq!(workflow_status(&dag, &done_wf)["type"], "done");
+        let task: serde_json::Value = serde_json::from_str(&dag.get_task(&done_id)).unwrap();
+        assert_eq!(task["review"]["status"], "blocked");
+
+        let resp: serde_json::Value = serde_json::from_str(
+            &dag.submit_workflow(
+                &serde_json::json!([
+                    {"agent": "a", "prompt": "ok", "depends_on": []},
+                    {"agent": "b", "prompt": "boom", "depends_on": []},
+                ])
+                .to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let failed_wf = resp["workflow_id"].as_str().unwrap().to_string();
+        let ok_id = resp["task_ids"][0].as_str().unwrap().to_string();
+        let bad_id = resp["task_ids"][1].as_str().unwrap().to_string();
+        dag.tick();
+        start_and_finish(&mut dag, &ok_id, "ses_ok");
+        dag.fail_task(&bad_id, "crashed").unwrap();
+        let before = workflow_status(&dag, &failed_wf);
+        assert_eq!(before["type"], "failed");
+
+        let resp: serde_json::Value = serde_json::from_str(
+            &dag.submit_review(&ok_id, &review_json("blocked", "also bad"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp["stored"], true);
+        assert_eq!(resp["workflow_failed"], false);
+        assert_eq!(workflow_status(&dag, &failed_wf), before);
+    }
+
+    #[test]
+    fn reviewer_idle_after_blocked_review_keeps_failure_and_deletes_session() {
+        let mut dag = DagEngine::new();
+        let (wf_id, ids) = review_chain(&mut dag);
+        dag.submit_review(&ids[0], &review_json("blocked", "unsafe"))
+            .unwrap();
+        let before = workflow_status(&dag, &wf_id);
+
+        let ev: serde_json::Value =
+            serde_json::from_str(&dag.process_event("session.idle", "ses_build", "{}")).unwrap();
+
+        assert_eq!(ev["delete_session"], "ses_build");
+        assert!(ev["reuse_session"].is_null());
+        assert_eq!(ev["notifications"].as_array().unwrap().len(), 0);
+        let reviewer: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[1])).unwrap();
+        assert_eq!(reviewer["status"]["type"], "done");
+        let follow: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[2])).unwrap();
+        assert!(follow["session_id"].is_null());
+
+        let after = workflow_status(&dag, &wf_id);
+        assert_eq!(after, before);
+        assert_eq!(after["reason"], "review blocked: unsafe");
+    }
+
+    #[test]
+    fn tick_skips_pending_tasks_in_failed_workflow() {
+        let mut dag = DagEngine::new();
+        let (_, ids) = review_chain(&mut dag);
+        dag.submit_review(&ids[0], &review_json("blocked", "no"))
+            .unwrap();
+        dag.process_event("session.idle", "ses_build", "{}");
+
+        let other = submit_ids(
+            &mut dag,
+            serde_json::json!([{"agent": "a", "prompt": "independent", "depends_on": []}]),
+        );
+
+        let started: serde_json::Value = serde_json::from_str(&dag.tick()).unwrap();
+        let started_ids: Vec<&str> = started
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(started_ids, vec![other[0].as_str()]);
+        let follow: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[2])).unwrap();
+        assert_eq!(follow["status"]["type"], "pending");
     }
 
     // ─── Session error / model override tests ──────────────────────────────────
