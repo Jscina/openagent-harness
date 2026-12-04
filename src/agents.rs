@@ -191,7 +191,7 @@ pub const AGENT_MODELS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "vision",
-        "anthropic/claude-haiku-4-5",
+        "anthropic/claude-haiku-5-5",
         "openai/gpt-6.1-terra",
         "openai/gpt-6.1-terra",
     ),

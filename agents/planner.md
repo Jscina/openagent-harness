@@ -31,9 +31,6 @@ permissions:
     resource: "*"
     effect: allow
   - action: skill
-    resource: caveman
-    effect: allow
-  - action: skill
     resource: memory-context
     effect: allow
   - action: skill
