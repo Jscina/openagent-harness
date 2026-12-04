@@ -95,6 +95,8 @@ import {
   surfaceNotifications,
   cleanupOrphanedSession,
   bindSessionOrCleanup,
+  deleteReleasedSessions,
+  failTaskAndCleanup,
 } from "./dag.js";
 import { BoundedSet, BoundedMap } from "./bounded.js";
 import {
@@ -535,12 +537,7 @@ export default Plugin.define({
             const message = e instanceof Error ? e.message : String(e);
 
             try {
-              const { session_id } = JSON.parse(
-                dag.fail_task(task.id, message),
-              ) as {
-                session_id: string | null;
-              };
-              if (session_id) await deleteSession(client, session_id);
+              await failTaskAndCleanup(dag, client, task.id, message);
             } catch {
               // already terminal — ignore
             }
@@ -1083,10 +1080,7 @@ export default Plugin.define({
             `[harness] task_complete failed: task_id=${task_id} session_id=${session_id} source=${errSource} errMsg=${errMsg}`,
           );
           try {
-            const { session_id: sid } = JSON.parse(
-              dag.fail_task(task_id, errMsg),
-            ) as { session_id: string | null };
-            if (sid) await deleteSession(client, sid);
+            await failTaskAndCleanup(dag, client, task_id, errMsg);
           } catch {
             // already terminal
           }
@@ -1368,8 +1362,12 @@ export default Plugin.define({
     // ── Events ───────────────────────────────────────────────────────────────
 
     async function surfaceReviewResult(raw: string): Promise<void> {
-      const parsed = JSON.parse(raw) as { notifications?: EventResult["notifications"] };
+      const parsed = JSON.parse(raw) as {
+        notifications?: EventResult["notifications"];
+        released_session_ids?: string[];
+      };
       await surfaceNotifications(parsed.notifications);
+      await deleteReleasedSessions(client, parsed.released_session_ids);
     }
 
     async function replayPendingReviews(): Promise<void> {
@@ -1378,8 +1376,15 @@ export default Plugin.define({
         let raw: string;
         try {
           raw = dag.submit_review(targetTaskId, reviewJson);
-        } catch {
-          // Target still not Done; keep it for a later idle.
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes("is not done")) {
+            console.error(
+              `[harness] dropping deferred review for ${targetTaskId}:`,
+              msg,
+            );
+            pendingReviews.delete(targetTaskId);
+          }
           continue;
         }
         pendingReviews.delete(targetTaskId);
@@ -1430,6 +1435,15 @@ export default Plugin.define({
       if (isNoop) {
         orphanedIdleEvents.set(sessionId, data);
         return;
+      }
+
+      // A replayed blocked review can fail the workflow and release the reused session.
+      if (
+        result.reuse_session &&
+        getTaskView(result.reuse_session.next_task_id)?.session_id !==
+          result.reuse_session.session_id
+      ) {
+        result.reuse_session = undefined;
       }
 
       await handleEventResult(result, client, dag);

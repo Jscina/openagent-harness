@@ -210,6 +210,10 @@ pub struct EventResult {
     /// instead of deleting it.  Mutually exclusive with `delete_session`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reuse_session: Option<SessionReuse>,
+    /// Sessions pre-assigned to Pending tasks of a workflow that just failed.
+    /// The plugin must delete them; they will never be started.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub released_sessions: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

@@ -46,4 +46,5 @@ export interface EventResult {
   notifications: Notification[];
   delete_session: string | null;
   reuse_session?: SessionReuse;
+  released_sessions?: string[];
 }

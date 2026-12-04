@@ -283,6 +283,7 @@ impl DagEngine {
             notifications: vec![],
             delete_session: None,
             reuse_session: None,
+            released_sessions: Vec::new(),
         };
 
         match event_type {
@@ -366,6 +367,7 @@ impl DagEngine {
                     self.push_workflow_notification(&wf, &mut result.notifications);
                 }
 
+                result.released_sessions = self.release_failed_workflow_sessions(&task_id);
                 self.session_to_task.remove(session_id);
                 result.delete_session = Some(session_id.to_string());
             }
@@ -562,7 +564,7 @@ impl DagEngine {
 
     /// Mark a task failed with a specific reason and propagate workflow status.
     ///
-    /// Returns JSON `{session_id: string|null}` or an error string.
+    /// Returns JSON `{session_id: string|null, released_session_ids}` or an error string.
     pub fn fail_task(&mut self, id: &str, reason: &str) -> Result<String, String> {
         let node = self
             .nodes
@@ -582,8 +584,13 @@ impl DagEngine {
             self.session_to_task.remove(sid);
         }
         self.update_workflow_status(id);
+        let released_session_ids = self.release_failed_workflow_sessions(id);
 
-        Ok(serde_json::json!({ "session_id": session_id }).to_string())
+        Ok(serde_json::json!({
+            "session_id": session_id,
+            "released_session_ids": released_session_ids,
+        })
+        .to_string())
     }
 
     pub fn set_task_result(&mut self, task_id: &str, text: &str) -> Result<(), String> {
@@ -643,7 +650,9 @@ impl DagEngine {
     /// keep their status; `tick()` stops starting tasks of a failed workflow.
     ///
     /// Returns JSON `{task_id, review_status, stored: true, workflow_failed,
-    /// notifications}` or an error string.
+    /// notifications, released_session_ids}` or an error string. Sessions
+    /// pre-assigned to Pending tasks of a failed workflow are unbound and
+    /// listed in `released_session_ids` for the caller to delete.
     pub fn submit_review(&mut self, task_id: &str, review_json: &str) -> Result<String, String> {
         let review: crate::types::ReviewFeedback =
             serde_json::from_str(review_json).map_err(|e| format!("invalid review JSON: {e}"))?;
@@ -684,15 +693,51 @@ impl DagEngine {
             self.push_workflow_notification(&status, &mut notifications);
             workflow_failed = true;
         }
+        let released_session_ids = self.release_failed_workflow_sessions(task_id);
 
         Ok(serde_json::json!({
             "task_id": task_id,
             "review_status": status_str,
             "stored": true,
             "workflow_failed": workflow_failed,
-            "notifications": notifications
+            "notifications": notifications,
+            "released_session_ids": released_session_ids,
         })
         .to_string())
+    }
+
+    /// Unbind sessions pre-assigned (by session reuse) to Pending tasks of a
+    /// failed workflow. `tick()` never starts those tasks, so the caller must
+    /// delete the returned sessions.
+    fn release_failed_workflow_sessions(&mut self, task_id: &str) -> Vec<String> {
+        let Some(node) = self.nodes.get(task_id) else {
+            return Vec::new();
+        };
+        if !self.workflow_failed_for(node) {
+            return Vec::new();
+        }
+        let Some(task_ids) = node
+            .workflow_id
+            .as_ref()
+            .and_then(|id| self.workflows.get(id))
+            .map(|wf| wf.tasks.clone())
+        else {
+            return Vec::new();
+        };
+
+        let mut released = Vec::new();
+        for tid in &task_ids {
+            if let Some(n) = self.nodes.get_mut(tid)
+                && matches!(n.task.status, TaskStatus::Pending)
+                && let Some(sid) = n.task.session_id.take()
+            {
+                released.push(sid);
+            }
+        }
+        for sid in &released {
+            self.session_to_task.remove(sid);
+        }
+        released
     }
 
     fn workflow_failed_for(&self, node: &Node) -> bool {
@@ -2457,6 +2502,124 @@ mod tests {
         assert_eq!(started_ids, vec![other[0].as_str()]);
         let follow: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[2])).unwrap();
         assert_eq!(follow["status"]["type"], "pending");
+    }
+
+    #[test]
+    fn tick_skips_independent_root_after_ordinary_task_failure() {
+        let mut dag = DagEngine::new();
+        let ids = submit_ids(
+            &mut dag,
+            serde_json::json!([
+                {"agent": "a", "prompt": "fails", "depends_on": []},
+                {"agent": "a", "prompt": "independent", "depends_on": []},
+            ]),
+        );
+        dag.fail_task(&ids[0], "boom").unwrap();
+
+        let started: serde_json::Value = serde_json::from_str(&dag.tick()).unwrap();
+        assert_eq!(started, serde_json::json!([]));
+        let other: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[1])).unwrap();
+        assert_eq!(other["status"]["type"], "pending");
+    }
+
+    fn reused_chain_with_parallel_root(dag: &mut DagEngine) -> Vec<String> {
+        let ids = submit_ids(
+            dag,
+            serde_json::json!([
+                {"agent": "builder", "prompt": "build", "depends_on": []},
+                {"agent": "builder", "prompt": "next", "depends_on": [0]},
+                {"agent": "builder", "prompt": "parallel", "depends_on": []},
+            ]),
+        );
+        dag.tick();
+        assert!(dag.task_started(&ids[2], "ses_par"));
+        start_and_finish(dag, &ids[0], "ses_reused");
+        let next: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[1])).unwrap();
+        assert_eq!(next["session_id"], "ses_reused");
+        ids
+    }
+
+    fn assert_released(dag: &mut DagEngine, next_id: &str) {
+        let next: serde_json::Value = serde_json::from_str(&dag.get_task(next_id)).unwrap();
+        assert!(next["session_id"].is_null());
+        assert_eq!(next["status"]["type"], "pending");
+        let late: serde_json::Value =
+            serde_json::from_str(&dag.process_event("session.idle", "ses_reused", "{}")).unwrap();
+        assert!(late["delete_session"].is_null());
+        assert!(late.get("reuse_session").is_none());
+        let started: serde_json::Value = serde_json::from_str(&dag.tick()).unwrap();
+        assert_eq!(started, serde_json::json!([]));
+    }
+
+    #[test]
+    fn blocked_review_releases_session_pre_assigned_by_reuse() {
+        let mut dag = DagEngine::new();
+        let ids = reused_chain_with_parallel_root(&mut dag);
+
+        let resp: serde_json::Value = serde_json::from_str(
+            &dag.submit_review(&ids[0], &review_json("blocked", "no"))
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(resp["workflow_failed"], true);
+        assert_eq!(
+            resp["released_session_ids"],
+            serde_json::json!(["ses_reused"])
+        );
+        assert_released(&mut dag, &ids[1]);
+    }
+
+    #[test]
+    fn non_blocking_review_releases_nothing() {
+        let mut dag = DagEngine::new();
+        let ids = reused_chain_with_parallel_root(&mut dag);
+
+        let resp: serde_json::Value = serde_json::from_str(
+            &dag.submit_review(&ids[0], &review_json("requested_changes", "nit"))
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(resp["released_session_ids"], serde_json::json!([]));
+        let next: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[1])).unwrap();
+        assert_eq!(next["session_id"], "ses_reused");
+    }
+
+    #[test]
+    fn session_error_on_parallel_branch_releases_pre_assigned_session() {
+        let mut dag = DagEngine::new();
+        let ids = reused_chain_with_parallel_root(&mut dag);
+
+        let result: serde_json::Value = serde_json::from_str(&dag.process_event(
+            "session.error",
+            "ses_par",
+            &serde_json::json!({"error": "boom"}).to_string(),
+        ))
+        .unwrap();
+
+        assert_eq!(result["delete_session"], "ses_par");
+        assert_eq!(
+            result["released_sessions"],
+            serde_json::json!(["ses_reused"])
+        );
+        assert_released(&mut dag, &ids[1]);
+    }
+
+    #[test]
+    fn fail_task_on_parallel_branch_releases_pre_assigned_session() {
+        let mut dag = DagEngine::new();
+        let ids = reused_chain_with_parallel_root(&mut dag);
+
+        let resp: serde_json::Value =
+            serde_json::from_str(&dag.fail_task(&ids[2], "boom").unwrap()).unwrap();
+
+        assert_eq!(resp["session_id"], "ses_par");
+        assert_eq!(
+            resp["released_session_ids"],
+            serde_json::json!(["ses_reused"])
+        );
+        assert_released(&mut dag, &ids[1]);
     }
 
     // ─── Session error / model override tests ──────────────────────────────────

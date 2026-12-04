@@ -161,12 +161,36 @@ export async function surfaceNotifications(
   }
 }
 
+export async function deleteReleasedSessions(
+  client: Parameters<typeof deleteSession>[0],
+  sessionIds: string[] | undefined,
+): Promise<void> {
+  for (const sid of sessionIds ?? []) {
+    await deleteSession(client, sid);
+  }
+}
+
+/** `dag.fail_task` plus deletion of the failed session and any released sessions. Throws if the task is terminal. */
+export async function failTaskAndCleanup(
+  dag: DagEngine,
+  client: Parameters<typeof deleteSession>[0],
+  taskId: string,
+  reason: string,
+): Promise<void> {
+  const { session_id, released_session_ids } = JSON.parse(
+    dag.fail_task(taskId, reason),
+  ) as { session_id: string | null; released_session_ids?: string[] };
+  if (session_id) await deleteSession(client, session_id);
+  await deleteReleasedSessions(client, released_session_ids);
+}
+
 export async function handleEventResult(
   result: EventResult,
   client: Parameters<typeof deleteSession>[0],
   dag: DagEngine,
 ): Promise<void> {
   await surfaceNotifications(result.notifications);
+  await deleteReleasedSessions(client, result.released_sessions);
   if (result.reuse_session) {
     // Pre-assign the session to the next task so the tick loop skips createSession.
     // task_started also updates session_to_task in the WASM engine.

@@ -1920,6 +1920,44 @@ describe('submit_review gating the workflow', () => {
     const snap = await snapshot(h, workflow_id);
     expect(snap.status).toMatchObject({ type: 'failed', reason: 'review blocked: early block' });
     expect(snap.tasks[0].review).toMatchObject({ status: 'blocked', summary: 'early block' });
+    expect(h.session.remove).toHaveBeenCalledWith({ sessionID: 'ses_def_idle' });
+    expect(snap.tasks[1].session_id).toBeNull();
+
+    await tickOnce();
+    await tickOnce();
+    const texts = h.session.prompt.mock.calls.map((c: any[]) => c[0].text as string);
+    expect(texts.some((t) => t.endsWith('next'))).toBe(false);
+    expect((await snapshot(h, workflow_id)).tasks[1].status.type).toBe('pending');
+  });
+
+  it('a session error on a parallel branch deletes the session reused by a pending task', async () => {
+    const h = await fresh();
+    h.session.create
+      .mockResolvedValueOnce({ id: 'ses_rel_1' })
+      .mockResolvedValueOnce({ id: 'ses_rel_2' });
+    const { workflow_id } = await submit(h, [
+      { agent: 'builder', prompt: 'build', depends_on: [] },
+      { agent: 'builder', prompt: 'next', depends_on: [0] },
+      { agent: 'builder', prompt: 'parallel', depends_on: [] },
+    ]);
+    await tickOnce();
+    const started = (await snapshot(h, workflow_id)).tasks;
+    const buildSession = started[0].session_id as string;
+    const parallelSession = started[2].session_id as string;
+
+    h.events.push(idleEvent(buildSession));
+    await flush();
+    expect((await snapshot(h, workflow_id)).tasks[1].session_id).toBe(buildSession);
+    expect(h.session.remove).not.toHaveBeenCalledWith({ sessionID: buildSession });
+
+    h.events.push(failedEvent(parallelSession, { type: 'unknown', message: 'boom' }));
+    await flush();
+
+    const snap = await snapshot(h, workflow_id);
+    expect(snap.status.type).toBe('failed');
+    expect(snap.tasks[1].session_id).toBeNull();
+    expect(h.session.remove).toHaveBeenCalledWith({ sessionID: parallelSession });
+    expect(h.session.remove).toHaveBeenCalledWith({ sessionID: buildSession });
   });
 
   it('deferred blocked review is applied when the target completes via harness_task_complete', async () => {
