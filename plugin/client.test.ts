@@ -174,6 +174,24 @@ describe('sendMessage', () => {
     expect(session.prompt).toHaveBeenCalledWith({ sessionID: 'ses_abc', text: 'hi' });
   });
 
+  it('does not switch model when model is null, but still switches agent and prompts', async () => {
+    const session = makeSession();
+
+    await sendMessage(session, 'ses_abc', 'hi', null, 'consultant');
+    expect(session.switchAgent).toHaveBeenCalledWith({ sessionID: 'ses_abc', agent: 'consultant' });
+    expect(session.switchModel).not.toHaveBeenCalled();
+    expect(session.prompt).toHaveBeenCalledWith({ sessionID: 'ses_abc', text: 'hi' });
+  });
+
+  it('does not switch model when model is undefined, but still prompts', async () => {
+    const session = makeSession();
+
+    await sendMessage(session, 'ses_abc', 'hi', undefined, 'builder');
+    expect(session.switchAgent).toHaveBeenCalledWith({ sessionID: 'ses_abc', agent: 'builder' });
+    expect(session.switchModel).not.toHaveBeenCalled();
+    expect(session.prompt).toHaveBeenCalledWith({ sessionID: 'ses_abc', text: 'hi' });
+  });
+
   it('does not switch agent when agent is null', async () => {
     const session = makeSession();
 

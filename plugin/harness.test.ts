@@ -2029,3 +2029,133 @@ describe('submit_review gating the workflow', () => {
     expect(h.session.remove).toHaveBeenCalledWith({ sessionID: 'ses_tick_rev' });
   });
 });
+
+describe('model selection and session reuse', () => {
+  const harnesses: Harness[] = [];
+
+  async function fresh(): Promise<Harness> {
+    const h = await makeHarness();
+    harnesses.push(h);
+    await ackMemory(h);
+    return h;
+  }
+
+  afterEach(async () => {
+    while (harnesses.length) await harnesses.pop()!.cleanup();
+    vi.restoreAllMocks();
+  });
+
+  const tickOnce = async () => {
+    await vi.advanceTimersByTimeAsync(500);
+    await flush();
+  };
+
+  async function dispatchNative(h: Harness, workflow_id: string) {
+    await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 });
+    await tickOnce();
+    return JSON.parse(await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 }));
+  }
+
+  async function submit(
+    h: Harness,
+    tasks: Array<{ agent: string; prompt: string; depends_on: number[]; model?: string }>,
+  ) {
+    return JSON.parse(await h.call('submit_workflow', { tasks })) as { workflow_id: string; task_ids: string[] };
+  }
+
+  it('tick path: a task without a model switches agent but never switches model', async () => {
+    const h = await fresh();
+    h.session.create.mockResolvedValueOnce({ id: 'ses_nomodel' });
+    await submit(h, [{ agent: 'consultant', prompt: 'review', depends_on: [] }]);
+    await tickOnce();
+
+    expect(h.session.switchAgent).toHaveBeenCalledWith({ sessionID: 'ses_nomodel', agent: 'consultant' });
+    expect(h.session.switchModel).not.toHaveBeenCalled();
+    expect(h.session.prompt).toHaveBeenCalledWith(expect.objectContaining({ sessionID: 'ses_nomodel' }));
+  });
+
+  it('tick path: a task with a model switches to the parsed model ref', async () => {
+    const h = await fresh();
+    h.session.create.mockResolvedValueOnce({ id: 'ses_model' });
+    await submit(h, [{ agent: 'builder', prompt: 'build', depends_on: [], model: 'openai/gpt-5#high' }]);
+    await tickOnce();
+
+    expect(h.session.switchModel).toHaveBeenCalledWith({
+      sessionID: 'ses_model',
+      model: { providerID: 'openai', id: 'gpt-5', variant: 'high' },
+    });
+  });
+
+  it('harness_dispatch_tasks omits the model key when a task has none', async () => {
+    const h = await fresh();
+    const { workflow_id } = await submit(h, [{ agent: 'explorer', prompt: 'map', depends_on: [] }]);
+    const ready = await dispatchNative(h, workflow_id);
+
+    expect(ready.status).toBe('tasks_ready');
+    expect(ready.tasks[0]).not.toHaveProperty('model');
+  });
+
+  it('an empty model string is treated as no model on both dispatch paths', async () => {
+    const h = await fresh();
+    const native = await submit(h, [{ agent: 'explorer', prompt: 'map', depends_on: [], model: '' }]);
+    const ready = await dispatchNative(h, native.workflow_id);
+    expect(ready.tasks[0]).not.toHaveProperty('model');
+
+    h.session.create.mockResolvedValueOnce({ id: 'ses_empty_model' });
+    await submit(h, [{ agent: 'builder', prompt: 'build', depends_on: [], model: '' }]);
+    await tickOnce();
+    expect(h.session.switchAgent).toHaveBeenCalledWith({ sessionID: 'ses_empty_model', agent: 'builder' });
+    expect(h.session.switchModel).not.toHaveBeenCalled();
+  });
+
+  it('harness_dispatch_tasks keeps the model when a task sets one', async () => {
+    const h = await fresh();
+    const { workflow_id } = await submit(h, [
+      { agent: 'explorer', prompt: 'map', depends_on: [], model: 'anthropic/claude-haiku-4-5' },
+    ]);
+    const ready = await dispatchNative(h, workflow_id);
+
+    expect(ready.status).toBe('tasks_ready');
+    expect(ready.tasks[0].model).toBe('anthropic/claude-haiku-4-5');
+  });
+
+  it('tick path: builder then consultant removes the builder session and creates a new one', async () => {
+    const h = await fresh();
+    h.session.create
+      .mockResolvedValueOnce({ id: 'ses_reuse_build' })
+      .mockResolvedValueOnce({ id: 'ses_reuse_consult' });
+    await submit(h, [
+      { agent: 'builder', prompt: 'build', depends_on: [] },
+      { agent: 'consultant', prompt: 'review', depends_on: [0] },
+    ]);
+    await tickOnce();
+    h.events.push(idleEvent('ses_reuse_build'));
+    await flush();
+    await tickOnce();
+
+    expect(h.session.remove).toHaveBeenCalledWith({ sessionID: 'ses_reuse_build' });
+    expect(h.session.create).toHaveBeenCalledTimes(2);
+    expect(h.session.create).toHaveBeenLastCalledWith(expect.objectContaining({ agent: 'consultant' }));
+    expect(h.session.switchAgent).toHaveBeenLastCalledWith({ sessionID: 'ses_reuse_consult', agent: 'consultant' });
+  });
+
+  it('tick path: builder then builder reuses the same session', async () => {
+    const h = await fresh();
+    h.session.create.mockResolvedValueOnce({ id: 'ses_reuse_same' });
+    await submit(h, [
+      { agent: 'builder', prompt: 'build', depends_on: [] },
+      { agent: 'builder', prompt: 'follow-up', depends_on: [0] },
+    ]);
+    await tickOnce();
+    h.events.push(idleEvent('ses_reuse_same'));
+    await flush();
+    await tickOnce();
+
+    expect(h.session.create).toHaveBeenCalledTimes(1);
+    expect(h.session.remove).not.toHaveBeenCalledWith({ sessionID: 'ses_reuse_same' });
+    const prompts = h.session.prompt.mock.calls.map((c: any[]) => c[0]);
+    expect(prompts).toHaveLength(2);
+    expect(prompts.every((p: any) => p.sessionID === 'ses_reuse_same')).toBe(true);
+    expect(prompts[1].text.endsWith('follow-up')).toBe(true);
+  });
+});

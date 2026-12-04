@@ -40,7 +40,19 @@ type Cleanup = () => Promise<void> | void;
 
 - All helpers take `ctx.session` (type `SessionClient`, a `Pick` of the six used methods) instead of a client.
 - `parseModel` is unchanged (`{providerID, modelID}`, no `#` handling). New `toModelRef` converts to the v2 shape and splits `#variant` at the first `#` after the provider slash (same rule as `Model.Ref.parse`); no `#` means no variant.
-- `sendMessage` = `switchAgent` (if agent) -> `switchModel` (if model) -> `prompt({sessionID, text})`. Agent first, because switching agent can reset the model. The model is applied per send. These are extra awaited requests but none wait for the turn.
+- `sendMessage` = `switchAgent` (if agent) -> `switchModel` (if model) -> `prompt({sessionID, text})`. The model is applied per send. A null, undefined or empty model skips `switchModel`, so the agent's frontmatter model applies (see "Model resolution" below). `switchAgent` does not touch the session model (see below), so the order is not load-bearing. These are extra awaited requests but none wait for the turn.
+- `harness_dispatch_tasks` omits the `model` key for a task without a model, so the orchestrator's `subagent` spawn does not pass one and the subagent tool falls back to the agent's frontmatter model.
+
+### Model resolution (verified against opencode v2.4.4, `/opt/homebrew/Cellar/opencode-v2/2.4.4/bin/opencode`)
+
+The server code is not in `node_modules/@opencode/*` (those packages only hold the client, schema and HTTP wrappers; `Session` has optional `agent` and `model`, and `session.agent.selected` / `session.model.selected` are separate events). The findings below come from the bundled server JS inside the installed binary (`strings` on the binary, searched by span name):
+
+- `Session.create` publishes `session.created` with `model: input.model` and `agent: input.agent`. It applies no default model and does not inherit the parent's model (only `metadata` and `permissions` fall back to the parent's). The plugin `ctx.session.create` passes `agent`/`model` straight through.
+- `Session.switchAgent` only publishes `session.agent.selected` (and is a no-op when the agent is unchanged). It does **not** clear or change the session model. `Session.switchModel` publishes `session.model.selected` and is a no-op when provider, id and variant are unchanged.
+- `SessionRunnerModel.select` picks the model for each model call: the session's `model` if set, else the `model` of the session's agent (`agent.select(session.agent).info.model`, i.e. the frontmatter `model:`), else the global fallback (`ModelResolver.fallback`, the configured default model). A plugin `experimental.model.resolve` hook can still override the result.
+- The `subagent` tool uses `input.model ?? agent.model ?? parent.model` when it creates the child session, so omitting `model` on the spawn applies the frontmatter model.
+
+Consequence: a session created by the plugin with an agent and no model, and never given `switchModel`, runs on that agent's frontmatter model. Caveat: `session.model` is sticky. Once `switchModel` has run on a session, later sends that skip it keep that model, and `switchAgent` does not reset it. With same-agent-only session reuse on the tick path, a task without a model that reuses the session of an earlier same-agent task that set an explicit model runs on that explicit model, not the frontmatter one. There is no API to clear a session model.
 - `abortSession` -> `interrupt`; returns `true` on any successful request (including `interrupted: false`), `false` on error.
 - `deleteSession` -> `remove`. `createSession` reads `result.id`.
 - `showToast(title, message, variant, duration?)` no longer takes a client and is a logged no-op (`console.info`).

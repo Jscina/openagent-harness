@@ -23,7 +23,7 @@ export interface ModelRef {
  * Does not interpret `#variant`; see {@link toModelRef}.
  */
 export function parseModel(
-  model: string,
+  model: string | null | undefined,
 ): { providerID: string; modelID: string } | undefined {
   if (!model) return undefined;
   const slash = model.indexOf("/");
@@ -36,7 +36,9 @@ export function parseModel(
  * Convert a "provider/model[#variant]" string to the v2 `{ providerID, id, variant? }`
  * shape. The variant is the text after the first `#` following the provider slash.
  */
-export function toModelRef(model: string): ModelRef | undefined {
+export function toModelRef(
+  model: string | null | undefined,
+): ModelRef | undefined {
   const parsed = parseModel(model);
   if (!parsed) return undefined;
   const hash = parsed.modelID.indexOf("#");
@@ -69,12 +71,13 @@ export async function createSession(
  * Send a prompt without waiting for the turn to finish.
  * v2 `session.prompt` only enqueues the message (`POST /api/session/{id}/prompt`);
  * it has no per-prompt model/agent, so those are applied to the session first.
+ * A null or empty model skips `switchModel` so the agent's own model applies.
  */
 export async function sendMessage(
   session: SessionClient,
   sessionId: string,
   prompt: string,
-  model: string,
+  model: string | null | undefined,
   agent?: string | null,
 ): Promise<void> {
   const modelRef = toModelRef(model);

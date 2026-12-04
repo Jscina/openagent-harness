@@ -151,7 +151,7 @@ interface HarnessToolDef<I> {
 interface ReadyTask {
   id: string;
   prompt: string;
-  model: string;
+  model?: string | null;
   agent: string | null;
   parent_session_id: string | null;
   existing_session_id?: string | null;
@@ -936,7 +936,7 @@ export default Plugin.define({
                   card_id: t.card_id,
                   agent: t.agent ?? "builder",
                 }),
-                model: t.model,
+                ...(t.model ? { model: t.model } : {}),
                 ...(t.card_id ? { card_id: t.card_id } : {}),
                 // Do NOT expose existing_session_id — native dispatch always spawns fresh.
                 description: `[harness-task:${t.id}] @${t.agent ?? "builder"}`,
