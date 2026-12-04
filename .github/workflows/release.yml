@@ -25,8 +25,9 @@ jobs:
       - name: Build WASM
         run: make wasm
 
-      - name: Check committed WASM is up to date
-        run: git diff --exit-code plugin/wasm/
+      # The .wasm binary is excluded: macOS arm64 and Linux x86_64 builds are not byte-identical, so the release ships this CI-built .wasm.
+      - name: Check committed WASM glue is up to date
+        run: git diff --exit-code -- plugin/wasm/openagent_harness.js plugin/wasm/openagent_harness.d.ts plugin/wasm/openagent_harness_bg.wasm.d.ts
 
       - name: Run Tests
         run: cargo test

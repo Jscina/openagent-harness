@@ -28,3 +28,7 @@ uuid = { version = "1", features = ["v4", "js"] }
 uuid = { version = "1", features = ["v4"] }
 dirs = "5"
 anyhow = "1"
+
+# The producers section records the wasm-bindgen build (source vs prebuilt), which differs per host.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["--strip-producers", "-O"]
