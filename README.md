@@ -26,7 +26,7 @@ Core runtime behavior:
 - The plugin sends prompts asynchronously to OpenCode v2 via `ctx.session.prompt({ sessionID, text })` (enqueued only, non-blocking).
 - Task progression is event-driven from `session.idle` / `session.status` / `session.execution.failed` events (via `ctx.event.subscribe()`) back into the DAG.
 - Plans are persisted to `.opencode/plans`, while live workflow state stays in memory.
-- After a task completes, the plugin may reuse its session for a downstream task (session reuse), avoiding a redundant `createSession` call.
+- After a task completes, the plugin reuses its session for the next task only when exactly one dependent becomes unblocked, that task uses the same agent, and the workflow has not failed; otherwise the session is deleted. Native dispatch never reuses sessions, so each native-dispatch task runs in a fresh session.
 
 ### Orchestrator/planner workflow
 
@@ -178,7 +178,7 @@ Agents grant their skills with `skill` rules in frontmatter `permissions:` (Open
 
 ## Model selection
 
-When the plugin starts a task, it uses the task's `model` if set, otherwise `anthropic/claude-sonnet-4-6`. For native-dispatch `subagent` spawns, the orchestrator can pass `model` to the `subagent` tool call; if omitted, the spawned agent's frontmatter `model:` applies. Task failure is final — when a session error occurs, the task is marked `Failed` and does not retry.
+The `model` field on a task is optional. When the plugin starts a task, it sets the task's `model` if one is given; otherwise the agent's frontmatter `model:` applies. A session reused from an earlier same-agent task keeps that task's model. For native-dispatch `subagent` spawns, the orchestrator can pass `model` to the `subagent` tool call; if omitted, the spawned agent's frontmatter `model:` applies. Task failure is final — when a session error occurs, the task is marked `Failed` and does not retry.
 
 ## Memory (RAG)
 

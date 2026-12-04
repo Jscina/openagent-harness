@@ -99,7 +99,8 @@ Key implementation details for anyone modifying `plugin/harness.ts` or related c
 
 ## Non-obvious gotchas
 
-- Model selection: task `model` (if set) is sent to the plugin-created session; otherwise `DEFAULT_MODEL` (`anthropic/claude-sonnet-4-6`) is used. For native-dispatch `subagent` spawns (orchestrator → subagent tool), an agent's frontmatter `model:` applies only if the spawn call does not pass `model`.
+- Model selection: `model` is optional on tasks and there is no harness default model. A missing, empty or whitespace-only `model` is stored as unset. On the tick path the plugin then skips `switchModel`, so the agent's frontmatter `model:` applies (OpenCode resolves the session model, then the agent's model, then its global default). For native-dispatch tasks, `harness_dispatch_tasks` omits `model` when the task has none, so the orchestrator's `subagent` spawn uses the frontmatter model unless it passes `model`.
+- Session reuse (tick path only): when a task finishes, its session goes to the next task only if exactly one dependent becomes unblocked, that task has the same `agent`, and the workflow has not failed. Otherwise the session is deleted. Native dispatch never reuses sessions. A reused session keeps the model of an earlier `switchModel` (OpenCode has no way to clear it), so a model-less task that reuses a same-agent session runs on that explicit model, not the frontmatter one.
 - Model string parsing: `provider/model`; if no `/`, provider defaults to `anthropic`; empty string means omit model.
 - State persistence is in-memory only; restart loses workflow/task state.
 - Rust 2024: `gen` is reserved; do not use it as an identifier.
