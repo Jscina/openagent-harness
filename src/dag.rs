@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use crate::types::*;
 
-const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-4-6";
 const SNAPSHOT_PREVIEW_CHARS: usize = 240;
 /// Hard cap on tasks accumulated in a single in-progress plan draft. Also acts as a
 /// runaway circuit breaker for `append_plan_task` callers.
@@ -113,9 +112,9 @@ impl DagEngine {
             let model = task
                 .model
                 .as_deref()
+                .map(str::trim)
                 .filter(|m| !m.is_empty())
-                .unwrap_or(DEFAULT_MODEL)
-                .to_string();
+                .map(str::to_string);
             self.nodes.insert(
                 ids[i].clone(),
                 Node {
@@ -324,7 +323,12 @@ impl DagEngine {
                     .get(&task_id)
                     .is_some_and(|n| self.workflow_failed_for(n));
 
-                if unblocked.len() == 1 && !workflow_failed {
+                // A different agent (e.g. a reviewer) must never inherit this conversation.
+                let same_agent = unblocked.len() == 1
+                    && self.nodes.get(&task_id).map(|n| &n.task.agent)
+                        == self.nodes.get(&unblocked[0]).map(|n| &n.task.agent);
+
+                if same_agent && !workflow_failed {
                     let next_task_id = unblocked[0].clone();
                     // Pre-assign the session to the next task so tick can detect it.
                     if let Some(next_node) = self.nodes.get_mut(&next_task_id) {
@@ -1153,16 +1157,31 @@ mod tests {
     }
 
     #[test]
-    fn submit_workflow_uses_default_model_when_empty() {
+    fn submit_workflow_leaves_empty_or_missing_model_unset() {
         let mut dag = DagEngine::new();
         let tasks = serde_json::json!([
-            {"agent": "explorer", "prompt": "p", "depends_on": [], "model": ""}
+            {"agent": "explorer", "prompt": "p", "depends_on": [], "model": ""},
+            {"agent": "explorer", "prompt": "p", "depends_on": [], "model": "  "},
+            {"agent": "explorer", "prompt": "p", "depends_on": []}
         ]);
         let resp: serde_json::Value =
             serde_json::from_str(&dag.submit_workflow(&tasks.to_string()).unwrap()).unwrap();
-        let id = resp["task_ids"][0].as_str().unwrap();
-        let task: serde_json::Value = serde_json::from_str(&dag.get_task(id)).unwrap();
-        assert_eq!(task["model"], DEFAULT_MODEL);
+        let wf_id = resp["workflow_id"].as_str().unwrap();
+        for id in resp["task_ids"].as_array().unwrap() {
+            let task: serde_json::Value =
+                serde_json::from_str(&dag.get_task(id.as_str().unwrap())).unwrap();
+            assert!(task.get("model").is_none(), "got {:?}", task.get("model"));
+        }
+        let snap: serde_json::Value =
+            serde_json::from_str(&dag.get_workflow_snapshot(wf_id)).unwrap();
+        for t in snap["tasks"].as_array().unwrap() {
+            assert!(t.get("model").is_none());
+        }
+        let ready: serde_json::Value = serde_json::from_str(&dag.tick()).unwrap();
+        assert_eq!(ready.as_array().unwrap().len(), 3);
+        for t in ready.as_array().unwrap() {
+            assert!(t.get("model").is_none());
+        }
     }
 
     #[test]
@@ -2333,7 +2352,8 @@ mod tests {
         start_and_finish(dag, &ids[0], "ses_build");
         let started: serde_json::Value = serde_json::from_str(&dag.tick()).unwrap();
         assert_eq!(started[0]["id"], ids[1].as_str());
-        assert_eq!(started[0]["existing_session_id"], "ses_build");
+        assert!(started[0].get("existing_session_id").is_none());
+        assert!(dag.task_started(&ids[1], "ses_review"));
         (wf_id, ids)
     }
 
@@ -2464,9 +2484,9 @@ mod tests {
         let before = workflow_status(&dag, &wf_id);
 
         let ev: serde_json::Value =
-            serde_json::from_str(&dag.process_event("session.idle", "ses_build", "{}")).unwrap();
+            serde_json::from_str(&dag.process_event("session.idle", "ses_review", "{}")).unwrap();
 
-        assert_eq!(ev["delete_session"], "ses_build");
+        assert_eq!(ev["delete_session"], "ses_review");
         assert!(ev["reuse_session"].is_null());
         assert_eq!(ev["notifications"].as_array().unwrap().len(), 0);
         let reviewer: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[1])).unwrap();
@@ -2485,7 +2505,7 @@ mod tests {
         let (_, ids) = review_chain(&mut dag);
         dag.submit_review(&ids[0], &review_json("blocked", "no"))
             .unwrap();
-        dag.process_event("session.idle", "ses_build", "{}");
+        dag.process_event("session.idle", "ses_review", "{}");
 
         let other = submit_ids(
             &mut dag,
@@ -2715,7 +2735,7 @@ mod tests {
             if t["id"] == id0 {
                 assert_eq!(t["model"], "openai/gpt-4o");
             } else {
-                assert_eq!(t["model"], DEFAULT_MODEL);
+                assert!(t.get("model").is_none());
             }
             assert!(t.get("fallback_models").is_none());
         }
@@ -2730,7 +2750,7 @@ mod tests {
         // Linear chain: task0 → task1
         let tasks = serde_json::json!([
             {"agent": "a", "prompt": "first",  "depends_on": []},
-            {"agent": "b", "prompt": "second", "depends_on": [0]},
+            {"agent": "a", "prompt": "second", "depends_on": [0]},
         ]);
         let resp: serde_json::Value =
             serde_json::from_str(&dag.submit_workflow(&tasks.to_string()).unwrap()).unwrap();
@@ -2798,12 +2818,43 @@ mod tests {
     }
 
     #[test]
+    fn delete_session_when_single_dependent_has_different_agent() {
+        let mut dag = DagEngine::new();
+        let ids = submit_ids(
+            &mut dag,
+            serde_json::json!([
+                {"agent": "builder", "prompt": "build", "depends_on": []},
+                {"agent": "consultant", "prompt": "review", "depends_on": [0]},
+            ]),
+        );
+
+        dag.tick();
+        assert!(dag.task_started(&ids[0], "ses_builder"));
+        let result: serde_json::Value =
+            serde_json::from_str(&dag.process_event("session.idle", "ses_builder", "null"))
+                .unwrap();
+
+        assert_eq!(result["delete_session"], "ses_builder");
+        assert!(result.get("reuse_session").is_none());
+        let reviewer: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[1])).unwrap();
+        assert!(reviewer["session_id"].is_null());
+
+        let ready: serde_json::Value = serde_json::from_str(&dag.tick()).unwrap();
+        assert_eq!(ready[0]["id"], ids[1].as_str());
+        assert!(ready[0].get("existing_session_id").is_none());
+        let late: serde_json::Value =
+            serde_json::from_str(&dag.process_event("session.idle", "ses_builder", "null"))
+                .unwrap();
+        assert!(late["delete_session"].is_null());
+    }
+
+    #[test]
     fn pre_assigned_session_id_appears_in_ready_task_from_tick() {
         let mut dag = DagEngine::new();
         // Linear chain: task0 → task1
         let tasks = serde_json::json!([
             {"agent": "a", "prompt": "first",  "depends_on": []},
-            {"agent": "b", "prompt": "second", "depends_on": [0]},
+            {"agent": "a", "prompt": "second", "depends_on": [0]},
         ]);
         let resp: serde_json::Value =
             serde_json::from_str(&dag.submit_workflow(&tasks.to_string()).unwrap()).unwrap();

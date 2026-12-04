@@ -42,7 +42,8 @@ pub struct ReviewFeedback {
 pub struct Task {
     pub id: String,
     pub prompt: String,
-    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub agent: Option<String>,
     pub session_id: Option<String>,
     pub status: TaskStatus,
@@ -87,7 +88,8 @@ pub struct Workflow {
 pub struct WorkflowTaskSnapshot {
     pub id: String,
     pub agent: Option<String>,
-    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub session_id: Option<String>,
     pub status: TaskStatus,
     pub depends_on: Vec<String>,
@@ -175,7 +177,8 @@ pub(crate) struct PlanDraft {
 pub(crate) struct ReadyTask {
     pub id: String,
     pub prompt: String,
-    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
@@ -352,6 +355,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t.card_id, None);
+        assert_eq!(t.model.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn task_without_model_deserializes_and_omits_model() {
+        let t: Task = serde_json::from_str(
+            r#"{"id":"1","prompt":"p","agent":null,"session_id":null,
+                "status":{"type":"pending"},"output":null}"#,
+        )
+        .unwrap();
+        assert_eq!(t.model, None);
+        let v = serde_json::to_value(&t).unwrap();
+        assert!(v.get("model").is_none());
     }
 
     #[test]

@@ -1994,16 +1994,20 @@ describe('submit_review gating the workflow', () => {
 
   it('tick path: a Pending task downstream of the reviewer is not started after a blocked review', async () => {
     const h = await fresh();
-    h.session.create.mockResolvedValueOnce({ id: 'ses_tick_rev' });
+    h.session.create
+      .mockResolvedValueOnce({ id: 'ses_tick_build' })
+      .mockResolvedValueOnce({ id: 'ses_tick_rev' });
     const { workflow_id, task_ids } = await submit(h, [
       { agent: 'builder', prompt: 'build', depends_on: [] },
       { agent: 'consultant', prompt: 'review', depends_on: [0] },
       { agent: 'builder', prompt: 'follow-up', depends_on: [1] },
     ]);
     await tickOnce();
-    h.events.push(idleEvent('ses_tick_rev'));
+    h.events.push(idleEvent('ses_tick_build'));
     await flush();
+    expect(h.session.remove).toHaveBeenCalledWith({ sessionID: 'ses_tick_build' });
     await tickOnce();
+    expect((await snapshot(h, workflow_id)).tasks[1].session_id).toBe('ses_tick_rev');
     const texts = () => h.session.prompt.mock.calls.map((c: any[]) => c[0].text as string);
     expect(texts().some((t) => t.endsWith('review'))).toBe(true);
     const createdBefore = h.session.create.mock.calls.length;
