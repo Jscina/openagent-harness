@@ -15,8 +15,8 @@ openagent-harness install --force --provider openai  # force overwrite with open
 cargo fmt && cargo clippy                     # default rustfmt/clippy config
 ```
 
-- Release CI (`.github/workflows/release.yml`, on `v*` tags) uses the pinned Rust toolchain (`rust-toolchain.toml`, 1.95.0) and wasm-pack 0.14.0. It runs `make wasm`, fails if `git diff --exit-code plugin/wasm/` shows a stale build, then runs `cargo test`, `cargo clippy -- -D warnings`, `npm --prefix plugin ci` and `npm --prefix plugin test` (Node 25).
-- If you change Rust WASM exports or `plugin/harness.ts`'s WASM interface, regenerate `plugin/wasm/` and commit the generated artifacts.
+- Release CI (`.github/workflows/release.yml`, on `v*` tags, or manually via `workflow_dispatch` as a dry run that builds and tests but never publishes a release) uses the pinned Rust toolchain (`rust-toolchain.toml`, 1.95.0) and wasm-pack 0.14.0. It runs `make wasm`, fails if `git diff --exit-code plugin/wasm/` shows a stale build, then runs `cargo test`, `cargo clippy -- -D warnings`, `npm --prefix plugin ci` and `npm --prefix plugin test` (Node 24 LTS).
+- Any change under `src/**` or `agents/*.md` requires `make wasm` and committing `plugin/wasm/`. Agent markdown is `include_str!`-embedded and returned by `get_agent_configs()`, so CI's strict `git diff --exit-code plugin/wasm/` fails otherwise.
 - **`make wasm` is NOT required for the `--provider` flag** — no `#[wasm_bindgen]` export signature changed, `get_agent_configs()` is untouched, and the committed `plugin/wasm/` artifacts remain valid. Provider rewriting happens purely in Rust land at install time.
 
 ## Entrypoints that matter
@@ -58,7 +58,7 @@ cargo fmt && cargo clippy                     # default rustfmt/clippy config
 - **memory-promote** — promote findings to system/ knowledge; allowed for: orchestrator, debugger, consultant.
 - **git-workflow** — builder: manages worktree lifecycle for parallel junior workers.
 - **git-worktree** — builder-junior: enforces atomic seed-commit + autosquash-fixup pattern inside worktree.
-- **pr-workflow** — referenced by orchestrator's PR task section and reviewer's body, but no agent's frontmatter grants it. Not shipped by this repo; install separately.
+- **pr-workflow** — referenced in the bodies of `agents/orchestrator.md` (PR task section) and `agents/planner.md` (reviewer exclusion note), but no agent's frontmatter grants it. Not shipped by this repo; install separately.
 
 **Builder worktree model:**
 - Builder applies `git-workflow` skill before spawning junior workers.
