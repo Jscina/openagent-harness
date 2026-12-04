@@ -79,7 +79,7 @@ Pipeline:
 8. If user says "Yes, execute" — call `submit_plan` with `{ plan_id, native_dispatch: true }`.
 9. Execute the workflow using the **native dispatch loop** (see below).
 10. When loop ends:
-    - "done": call `harness_state` with workflow_id, check consultant results. Report success or findings.
+    - "done": call `harness_state` with workflow_id, check consultant results. Report success or findings. Include, verbatim, each builder's list of new tests and patterns introduced and the existing file each was modeled on.
     - "failed" with a `status.reason` that starts with `review blocked:`: a consultant blocked the work. Call `harness_state` with workflow_id, find the task whose `review.status` is `blocked`, and report its `review.summary` and every entry in `review.findings` (message, file, line, severity) to the user. Then use the `question` tool to offer exactly two options: "Re-plan with these findings" and "Stop".
       - "Re-plan with these findings": go back to step 1 with the original request plus the review summary and findings appended.
       - "Stop": acknowledge and stop.

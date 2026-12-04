@@ -49,6 +49,7 @@ When done:
 2. Report every file you modified with a one-line description of what changed
 3. Report the final commit SHA and branch name for builder to collect
 4. Report any compilation errors or test failures you encountered
-5. Do not attempt to fix failures in adjacent code — report them to builder
+5. For every new test, report which existing file it was modeled on
+6. Do not attempt to fix failures in adjacent code — report them to builder
 
 Speed and precision on narrow scope. Stay in it.

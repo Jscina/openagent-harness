@@ -53,6 +53,16 @@ relationship, a service interaction pattern that silently misbehaves in a known 
 
 Bad candidates: "the bug in this PR was a typo on line 42" — true, but doesn't generalize.
 
+## Put the rule in the heading
+
+Agents usually see `system/` files through `assembleContext` compact mode, which shows only the H2 headings (`## ...` lines) and hides the text below them. The auto-injected memory preamble always uses compact mode. Write each promoted rule so the heading itself states the rule. The body can only add detail, because most agents never read it. For example:
+
+```markdown
+## Source-scan tests are a legacy XSS guard; never use them as a template; new tests execute via Graal
+```
+
+A heading like `## Testing notes` with the rule in the body tells the agent nothing in compact mode.
+
 ## No-card mode
 
 Outside work context there is no card and no `trace.md`. `memory_promote` without `cardId` is the

@@ -61,4 +61,4 @@ Done when:
 - All worktrees are cleaned up per the `git-workflow` skill
 - Your output is ready for consultant
 
-Deliver: summary of changes, tests run, pre-existing issues not fixed.
+Deliver: summary of changes, tests run, pre-existing issues not fixed. New tests and patterns introduced, and which existing file each was modeled on.

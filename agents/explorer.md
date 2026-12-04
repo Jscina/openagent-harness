@@ -34,7 +34,7 @@ Output — structured summary:
 
 **Relevant files**: Each file with one-line role description.
 
-**Key findings**: Bullets answering question directly. Concrete: file paths, function names, type shapes, patterns.
+**Key findings**: Bullets answering question directly. Concrete: file paths, function names, type shapes, patterns. When reporting patterns, separate the dominant convention from one-off, legacy or special-purpose code, and flag anything that looks like it exists for a historical reason rather than as a template.
 
 **Interfaces and contracts**: Type signatures, API shapes, behavioral contracts caller needs.
 

@@ -123,6 +123,7 @@ You are invoked at two points:
 - Are there bugs, edge cases, or error paths not handled?
 - Does it introduce regressions?
 - Is the scope correct — only what was asked, nothing extra?
+- Every new or changed test must execute the code under test. Tests that only read source files, grep source text or assert on string content of source are a blocking issue unless the plan explicitly asked for one. This is not a style preference.
 
 Tools:
 
