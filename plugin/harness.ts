@@ -92,6 +92,7 @@ import {
   findOwningWorkflowId,
   sleep,
   handleEventResult,
+  surfaceNotifications,
   cleanupOrphanedSession,
   bindSessionOrCleanup,
 } from "./dag.js";
@@ -1055,6 +1056,7 @@ export default Plugin.define({
           }
 
           await handleEventResult(result, client, dag);
+          await replayPendingReviews();
 
           const autoTraced = autoTraceTask(task_id, { ok: true }, session_id);
 
@@ -1171,8 +1173,9 @@ export default Plugin.define({
         // whatever card happens to be active — silently tracing to the
         // wrong card would be worse than not tracing at all.
 
+        let raw: string;
         try {
-          return dag.submit_review(task_id, reviewJson);
+          raw = dag.submit_review(task_id, reviewJson);
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
           if (
@@ -1191,6 +1194,8 @@ export default Plugin.define({
           }
           throw err;
         }
+        await surfaceReviewResult(raw);
+        return raw;
       },
     });
 
@@ -1362,6 +1367,26 @@ export default Plugin.define({
 
     // ── Events ───────────────────────────────────────────────────────────────
 
+    async function surfaceReviewResult(raw: string): Promise<void> {
+      const parsed = JSON.parse(raw) as { notifications?: EventResult["notifications"] };
+      await surfaceNotifications(parsed.notifications);
+    }
+
+    async function replayPendingReviews(): Promise<void> {
+      if (pendingReviews.size === 0) return;
+      for (const [targetTaskId, reviewJson] of [...pendingReviews]) {
+        let raw: string;
+        try {
+          raw = dag.submit_review(targetTaskId, reviewJson);
+        } catch {
+          // Target still not Done; keep it for a later idle.
+          continue;
+        }
+        pendingReviews.delete(targetTaskId);
+        await surfaceReviewResult(raw);
+      }
+    }
+
     /**
      * Handle "session went idle" (from `session.idle` or `session.status` with
      * `status.type === "idle"`). Forwards to the engine as "session.idle".
@@ -1391,18 +1416,7 @@ export default Plugin.define({
         autoTraceTask(running.id, { ok: true }, sessionId);
       }
 
-      // Apply any deferred reviews now that tasks may have transitioned to Done.
-      if (pendingReviews.size > 0) {
-        for (const [targetTaskId, reviewJson] of pendingReviews) {
-          try {
-            dag.submit_review(targetTaskId, reviewJson);
-            pendingReviews.delete(targetTaskId);
-          } catch {
-            // Target task still not Done (e.g., different task went idle);
-            // leave it in the map for the next idle event.
-          }
-        }
-      }
+      await replayPendingReviews();
 
       // Detect no-op result → session not yet registered in the DAG.
       // This happens for native-dispatch tasks whose subagent call finishes

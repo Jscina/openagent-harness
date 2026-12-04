@@ -151,16 +151,22 @@ export async function bindSessionOrCleanup(
   return true;
 }
 
+export async function surfaceNotifications(
+  notifications: EventResult["notifications"] | undefined,
+): Promise<void> {
+  for (const n of notifications ?? []) {
+    if (n.type === "toast") {
+      await showToast(n.title, n.message, n.variant as "info" | "success" | "warning" | "error", n.duration);
+    }
+  }
+}
+
 export async function handleEventResult(
   result: EventResult,
   client: Parameters<typeof deleteSession>[0],
   dag: DagEngine,
 ): Promise<void> {
-  for (const n of result.notifications) {
-    if (n.type === "toast") {
-      await showToast(n.title, n.message, n.variant as "info" | "success" | "warning" | "error", n.duration);
-    }
-  }
+  await surfaceNotifications(result.notifications);
   if (result.reuse_session) {
     // Pre-assign the session to the next task so the tick loop skips createSession.
     // task_started also updates session_to_task in the WASM engine.

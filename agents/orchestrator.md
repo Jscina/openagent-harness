@@ -80,9 +80,12 @@ Pipeline:
 9. Execute the workflow using the **native dispatch loop** (see below).
 10. When loop ends:
     - "done": call `harness_state` with workflow_id, check consultant results. Report success or findings.
-    - "failed": call `harness_state` with workflow_id, find failed task, report what/why.
+    - "failed" with a `status.reason` that starts with `review blocked:`: a consultant blocked the work. Call `harness_state` with workflow_id, find the task whose `review.status` is `blocked`, and report its `review.summary` and every entry in `review.findings` (message, file, line, severity) to the user. Then use the `question` tool to offer exactly two options: "Re-plan with these findings" and "Stop".
+      - "Re-plan with these findings": go back to step 1 with the original request plus the review summary and findings appended.
+      - "Stop": acknowledge and stop.
+    - "failed" for any other reason: call `harness_state` with workflow_id, find failed task, report what/why.
     - "cancelled": report that the workflow was cancelled (by `harness_cancel`) and stop.
-11. Stop. Do not ask follow-up questions about the workflow status.
+11. Stop. Do not ask follow-up questions about the workflow status. The only exception is the two-option question after a `review blocked:` failure in step 10.
 
 **Stop request mid-execution** — user asks to stop, cancel, or abort a running workflow.
 → Call `harness_cancel({ workflow_id })` for the active workflow (or `harness_cancel({ task_id })`

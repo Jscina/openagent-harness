@@ -1819,3 +1819,171 @@ describe('event-driven auto-trace', () => {
     expect(memoryMocks.appendTrace).toHaveBeenCalledWith(expect.objectContaining({ cardId: 'ONLY' }));
   });
 });
+
+describe('submit_review gating the workflow', () => {
+  const harnesses: Harness[] = [];
+
+  async function fresh(): Promise<Harness> {
+    const h = await makeHarness();
+    harnesses.push(h);
+    await ackMemory(h);
+    return h;
+  }
+
+  afterEach(async () => {
+    while (harnesses.length) await harnesses.pop()!.cleanup();
+    vi.restoreAllMocks();
+  });
+
+  const tickOnce = async () => {
+    await vi.advanceTimersByTimeAsync(500);
+    await flush();
+  };
+
+  async function dispatchNative(h: Harness, workflow_id: string) {
+    await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 });
+    await tickOnce();
+    return JSON.parse(await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 }));
+  }
+
+  async function submit(h: Harness, tasks: Array<{ agent: string; prompt: string; depends_on: number[] }>) {
+    return JSON.parse(await h.call('submit_workflow', { tasks })) as { workflow_id: string; task_ids: string[] };
+  }
+
+  const complete = (h: Harness, task_id: string, session_id: string) =>
+    h.call('harness_task_complete', { task_id, session_id, status: 'done' }).then((r) => JSON.parse(r));
+
+  const review = (h: Harness, task_id: string, status: string, summary: string, findings: unknown[] = [], sessionID = 'ses_reviewer') =>
+    h.call('submit_review', { task_id, status, summary, findings }, makeContext('consultant', sessionID)).then((r) => JSON.parse(r));
+
+  const snapshot = async (h: Harness, workflow_id: string) =>
+    (JSON.parse(await h.call('harness_state', { workflow_id })) as { snapshot: any }).snapshot;
+
+  const twoTasks = [
+    { agent: 'builder', prompt: 'build', depends_on: [] },
+    { agent: 'builder', prompt: 'next', depends_on: [0] },
+  ];
+
+  it('a blocked review on a Done task fails the running workflow and dispatch reports failed', async () => {
+    const h = await fresh();
+    const info = vi.spyOn(console, 'info');
+    const { workflow_id, task_ids } = await submit(h, twoTasks);
+    await dispatchNative(h, workflow_id);
+    await complete(h, task_ids[0], 'ses_blk_a');
+
+    const out = await review(h, task_ids[0], 'blocked', 'missing tests');
+    expect(out).toMatchObject({ task_id: task_ids[0], review_status: 'blocked', stored: true, workflow_failed: true });
+
+    const snap = await snapshot(h, workflow_id);
+    expect(snap.status.type).toBe('failed');
+    expect(snap.status.reason.startsWith('review blocked:')).toBe(true);
+    expect(snap.status.reason).toContain('missing tests');
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('toast (error): Workflow failed: review blocked: missing tests'));
+
+    const polled = JSON.parse(await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 }));
+    expect(polled.status).toBe('failed');
+    expect(polled.tasks).toEqual([]);
+  });
+
+  it('requested_changes and approved reviews are stored without failing the workflow', async () => {
+    const h = await fresh();
+    const { workflow_id, task_ids } = await submit(h, twoTasks);
+    await dispatchNative(h, workflow_id);
+    await complete(h, task_ids[0], 'ses_ok_a');
+
+    const changes = await review(h, task_ids[0], 'requested_changes', 'nits', [{ message: 'rename x' }]);
+    expect(changes).toMatchObject({ stored: true, workflow_failed: false });
+    let snap = await snapshot(h, workflow_id);
+    expect(snap.status.type).toBe('running');
+    expect(snap.tasks[0].review).toMatchObject({ status: 'requested_changes', summary: 'nits' });
+
+    const approved = await review(h, task_ids[0], 'approved', 'lgtm');
+    expect(approved).toMatchObject({ stored: true, workflow_failed: false });
+    snap = await snapshot(h, workflow_id);
+    expect(snap.status.type).toBe('running');
+    expect(snap.tasks[0].review).toMatchObject({ status: 'approved', summary: 'lgtm' });
+  });
+
+  it('deferred blocked review is applied when the target goes idle via a session.idle event', async () => {
+    const h = await fresh();
+    h.session.create.mockResolvedValueOnce({ id: 'ses_def_idle' });
+    const { workflow_id, task_ids } = await submit(h, twoTasks);
+    await tickOnce();
+
+    const out = await review(h, task_ids[0], 'blocked', 'early block');
+    expect(out).toMatchObject({ deferred: true, stored: false });
+    expect((await snapshot(h, workflow_id)).status.type).toBe('running');
+
+    h.events.push(idleEvent('ses_def_idle'));
+    await flush();
+
+    const snap = await snapshot(h, workflow_id);
+    expect(snap.status).toMatchObject({ type: 'failed', reason: 'review blocked: early block' });
+    expect(snap.tasks[0].review).toMatchObject({ status: 'blocked', summary: 'early block' });
+  });
+
+  it('deferred blocked review is applied when the target completes via harness_task_complete', async () => {
+    const h = await fresh();
+    const { workflow_id, task_ids } = await submit(h, twoTasks);
+    await dispatchNative(h, workflow_id);
+
+    const out = await review(h, task_ids[0], 'blocked', 'native block');
+    expect(out).toMatchObject({ deferred: true, stored: false });
+
+    const done = await complete(h, task_ids[0], 'ses_def_native');
+    expect(done.status).toBe('done');
+
+    const snap = await snapshot(h, workflow_id);
+    expect(snap.status).toMatchObject({ type: 'failed', reason: 'review blocked: native block' });
+    const polled = JSON.parse(await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 }));
+    expect(polled.status).toBe('failed');
+  });
+
+  it('harness_state exposes the review summary, findings and failure reason', async () => {
+    const h = await fresh();
+    const { workflow_id, task_ids } = await submit(h, twoTasks);
+    await dispatchNative(h, workflow_id);
+    await complete(h, task_ids[0], 'ses_state_a');
+
+    const findings = [{ message: 'no error handling', file: 'src/a.rs', line: 12, severity: 'blocking' }];
+    await review(h, task_ids[0], 'blocked', 'unsafe unwrap', findings);
+
+    const snap = await snapshot(h, workflow_id);
+    expect(snap.status).toEqual({ type: 'failed', task_id: task_ids[0], reason: 'review blocked: unsafe unwrap' });
+    const target = snap.tasks.find((t: any) => t.id === task_ids[0]);
+    expect(target.review).toMatchObject({ status: 'blocked', summary: 'unsafe unwrap', findings });
+  });
+
+  it('tick path: a Pending task downstream of the reviewer is not started after a blocked review', async () => {
+    const h = await fresh();
+    h.session.create.mockResolvedValueOnce({ id: 'ses_tick_rev' });
+    const { workflow_id, task_ids } = await submit(h, [
+      { agent: 'builder', prompt: 'build', depends_on: [] },
+      { agent: 'consultant', prompt: 'review', depends_on: [0] },
+      { agent: 'builder', prompt: 'follow-up', depends_on: [1] },
+    ]);
+    await tickOnce();
+    h.events.push(idleEvent('ses_tick_rev'));
+    await flush();
+    await tickOnce();
+    const texts = () => h.session.prompt.mock.calls.map((c: any[]) => c[0].text as string);
+    expect(texts().some((t) => t.endsWith('review'))).toBe(true);
+    const createdBefore = h.session.create.mock.calls.length;
+
+    vi.setSystemTime(Date.now() + 5000);
+    await review(h, task_ids[0], 'blocked', 'stop here', [], 'ses_tick_rev');
+    expect((await snapshot(h, workflow_id)).status.type).toBe('failed');
+
+    h.events.push(idleEvent('ses_tick_rev'));
+    await flush();
+    await tickOnce();
+    await tickOnce();
+
+    expect(h.session.create).toHaveBeenCalledTimes(createdBefore);
+    expect(texts().some((t) => t.endsWith('follow-up'))).toBe(false);
+    const snap = await snapshot(h, workflow_id);
+    expect(snap.tasks.find((t: any) => t.id === task_ids[1]).status.type).toBe('done');
+    expect(snap.tasks.find((t: any) => t.id === task_ids[2]).status.type).toBe('pending');
+    expect(h.session.remove).toHaveBeenCalledWith({ sessionID: 'ses_tick_rev' });
+  });
+});
