@@ -30,13 +30,20 @@ export function truncateTail(text: string, max = UPSTREAM_MAX_CHARS): string {
   return `[truncated: last ${max} of ${text.length} characters shown]\n${text.slice(-max)}`;
 }
 
+const BLOCK_TAG_LINE = /^([ \t]*)<(\/?(?:upstream-results|memory-context)[ \t]*)>([ \t]*)$/gm;
+
+// Entry text is untrusted agent output; a bare tag line would close or open a block early.
+export function escapeBlockTags(text: string): string {
+  return text.replace(BLOCK_TAG_LINE, "$1&lt;$2&gt;$3");
+}
+
 function renderEntry(entry: UpstreamEntry): string {
   const header = `### task_id: ${entry.task_id} | agent: ${entry.agent ?? "unknown"} | status: ${entry.status}`;
   if (entry.result) {
-    return `${header}\nresult:\n${truncateHead(entry.result)}`;
+    return `${header}\nresult:\n${escapeBlockTags(truncateHead(entry.result))}`;
   }
   if (entry.output) {
-    return `${header}\nresult (tool-output tail, no final result recorded):\n${truncateTail(entry.output)}`;
+    return `${header}\nresult (tool-output tail, no final result recorded):\n${escapeBlockTags(truncateTail(entry.output))}`;
   }
   return `${header}\nresult: (no result recorded)`;
 }
