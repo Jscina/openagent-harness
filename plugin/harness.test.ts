@@ -1441,6 +1441,226 @@ describe('card_id threading and task memory preamble', () => {
   });
 });
 
+describe('upstream results in dependent prompts', () => {
+  const harnesses: Harness[] = [];
+
+  async function fresh(): Promise<Harness> {
+    const h = await makeHarness();
+    harnesses.push(h);
+    await ackMemory(h);
+    return h;
+  }
+
+  afterEach(async () => {
+    while (harnesses.length) await harnesses.pop()!.cleanup();
+    vi.restoreAllMocks();
+  });
+
+  const tickOnce = async () => {
+    await vi.advanceTimersByTimeAsync(500);
+    await flush();
+  };
+
+  async function dispatchNative(h: Harness, workflow_id: string) {
+    await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 });
+    await tickOnce();
+    return JSON.parse(await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 }));
+  }
+
+  async function submit(h: Harness, tasks: Array<{ agent: string; prompt: string; depends_on: number[] }>) {
+    return JSON.parse(await h.call('submit_workflow', { tasks })) as { workflow_id: string; task_ids: string[] };
+  }
+
+  const complete = (h: Harness, task_id: string, session_id: string, extra: Record<string, unknown> = {}) =>
+    h.call('harness_task_complete', { task_id, session_id, status: 'done', ...extra }).then((r) => JSON.parse(r));
+
+  const entry = (id: string, agent: string, status: string, result: string) =>
+    `### task_id: ${id} | agent: ${agent} | status: ${status}\nresult:\n${result}`;
+
+  it('native dispatch: B receives A\'s result after the memory block and before its own prompt', async () => {
+    const h = await fresh();
+    const { workflow_id, task_ids } = await submit(h, [
+      { agent: 'explorer', prompt: 'map', depends_on: [] },
+      { agent: 'builder', prompt: 'build', depends_on: [0] },
+    ]);
+
+    const first = await dispatchNative(h, workflow_id);
+    expect(first.tasks).toHaveLength(1);
+    expect(first.tasks[0].prompt).toBe(`${preambleFor(undefined, 'explorer')}\nmap`);
+
+    const done = await complete(h, task_ids[0], 'ses_up_a', { result: 'A found X' });
+    expect(done.status).toBe('done');
+
+    await tickOnce();
+    const second = JSON.parse(await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 }));
+    expect(second.tasks[0].task_id).toBe(task_ids[1]);
+    expect(second.tasks[0].prompt).toBe(
+      `${preambleFor(undefined, 'builder')}\n<upstream-results>\n${entry(task_ids[0], 'explorer', 'done', 'A found X')}\n</upstream-results>\n\nbuild`,
+    );
+  });
+
+  it('lists two dependencies in dependency order', async () => {
+    const h = await fresh();
+    const { workflow_id, task_ids } = await submit(h, [
+      { agent: 'explorer', prompt: 'map', depends_on: [] },
+      { agent: 'researcher', prompt: 'docs', depends_on: [] },
+      { agent: 'builder', prompt: 'build', depends_on: [1, 0] },
+    ]);
+    const first = await dispatchNative(h, workflow_id);
+    expect(first.tasks).toHaveLength(2);
+    await complete(h, task_ids[0], 'ses_two_a', { result: 'from explorer' });
+    await complete(h, task_ids[1], 'ses_two_b', { result: 'from researcher' });
+
+    await tickOnce();
+    const ready = JSON.parse(await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 }));
+    const prompt = ready.tasks[0].prompt as string;
+    expect(prompt).toContain(
+      `<upstream-results>\n${entry(task_ids[1], 'researcher', 'done', 'from researcher')}\n\n${entry(task_ids[0], 'explorer', 'done', 'from explorer')}\n</upstream-results>`,
+    );
+  });
+
+  it('truncates a long result to 4,000 characters with a marker', async () => {
+    const h = await fresh();
+    const { workflow_id, task_ids } = await submit(h, [
+      { agent: 'explorer', prompt: 'map', depends_on: [] },
+      { agent: 'builder', prompt: 'build', depends_on: [0] },
+    ]);
+    await dispatchNative(h, workflow_id);
+    await complete(h, task_ids[0], 'ses_long', { result: 'x'.repeat(4500) });
+    await tickOnce();
+    const ready = JSON.parse(await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 }));
+    const prompt = ready.tasks[0].prompt as string;
+    expect(prompt).toContain(`${'x'.repeat(4000)}\n[truncated: first 4000 of 4500 characters shown]`);
+    expect(prompt).not.toContain('x'.repeat(4001));
+  });
+
+  it('does not add a second block, but a prose mention still gets one', async () => {
+    const h = await fresh();
+    const existing = '<upstream-results>\nmanual\n</upstream-results>\n\nbuild';
+    const prose = 'Read the <upstream-results> block first. build';
+    const { workflow_id, task_ids } = await submit(h, [
+      { agent: 'explorer', prompt: 'map', depends_on: [] },
+      { agent: 'builder', prompt: existing, depends_on: [0] },
+      { agent: 'builder', prompt: prose, depends_on: [0] },
+    ]);
+    await dispatchNative(h, workflow_id);
+    await complete(h, task_ids[0], 'ses_idem', { result: 'R' });
+    await tickOnce();
+    const ready = JSON.parse(await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 }));
+    const byId = new Map<string, string>(ready.tasks.map((t: any) => [t.task_id, t.prompt]));
+
+    expect(byId.get(task_ids[1])).toBe(`${preambleFor(undefined, 'builder')}\n${existing}`);
+    expect(byId.get(task_ids[2])).toBe(
+      `${preambleFor(undefined, 'builder')}\n<upstream-results>\n${entry(task_ids[0], 'explorer', 'done', 'R')}\n</upstream-results>\n\n${prose}`,
+    );
+  });
+
+  it('tick path: a task without dependencies gets no block; a dependent gets the upstream tool-output tail', async () => {
+    const h = await fresh();
+    h.session.create.mockResolvedValueOnce({ id: 'ses_tick_a' });
+    const { task_ids } = await submit(h, [
+      { agent: 'explorer', prompt: 'a work', depends_on: [] },
+      { agent: 'builder', prompt: 'b work', depends_on: [0] },
+    ]);
+    await tickOnce();
+    expect(h.session.prompt).toHaveBeenCalledWith({
+      sessionID: 'ses_tick_a',
+      text: `${preambleFor(undefined, 'explorer')}\na work`,
+    });
+
+    h.hooks.get('execute.after')!({
+      tool: 'bash', sessionID: 'ses_tick_a', id: 'c1', input: {}, status: 'completed', result: { content: 'tool said hi' },
+    });
+    h.events.push(idleEvent('ses_tick_a'));
+    await flush();
+    await tickOnce();
+
+    const sent = h.session.prompt.mock.calls.map((c: any[]) => c[0].text as string).find((t) => t.endsWith('b work'));
+    expect(sent).toBe(
+      `${preambleFor(undefined, 'builder')}\n<upstream-results>\n### task_id: ${task_ids[0]} | agent: explorer | status: done\nresult (tool-output tail, no final result recorded):\ntool said hi\n</upstream-results>\n\nb work`,
+    );
+  });
+
+  it('without result, completion behaves as before and the dependent gets a no-result placeholder', async () => {
+    const h = await fresh();
+    const setResult = vi.spyOn(DagEngine.prototype, 'set_task_result');
+    const { workflow_id, task_ids } = await submit(h, [
+      { agent: 'explorer', prompt: 'map', depends_on: [] },
+      { agent: 'builder', prompt: 'build', depends_on: [0] },
+    ]);
+    await dispatchNative(h, workflow_id);
+    const done = await complete(h, task_ids[0], 'ses_nores');
+    expect(done).toEqual({ registered: true, task_id: task_ids[0], session_id: 'ses_nores', status: 'done', auto_traced: false });
+    expect(setResult).not.toHaveBeenCalled();
+
+    await tickOnce();
+    const ready = JSON.parse(await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 }));
+    expect(ready.tasks[0].prompt).toContain(
+      `### task_id: ${task_ids[0]} | agent: explorer | status: done\nresult: (no result recorded)`,
+    );
+  });
+
+  it('records the result before the idle event is processed', async () => {
+    const h = await fresh();
+    const setResult = vi.spyOn(DagEngine.prototype, 'set_task_result');
+    const processEvent = vi.spyOn(DagEngine.prototype, 'process_event');
+    const { workflow_id, task_ids } = await submit(h, [{ agent: 'builder', prompt: 'w', depends_on: [] }]);
+    await dispatchNative(h, workflow_id);
+    await complete(h, task_ids[0], 'ses_order', { result: 'final' });
+
+    expect(setResult).toHaveBeenCalledWith(task_ids[0], 'final');
+    const idleCall = processEvent.mock.calls.findIndex((c) => c[0] === 'session.idle');
+    expect(setResult.mock.invocationCallOrder[0]).toBeLessThan(processEvent.mock.invocationCallOrder[idleCall]);
+  });
+
+  it('records the result before failing the task on the failed path', async () => {
+    const h = await fresh();
+    const setResult = vi.spyOn(DagEngine.prototype, 'set_task_result');
+    const failTask = vi.spyOn(DagEngine.prototype, 'fail_task');
+    const { workflow_id, task_ids } = await submit(h, [{ agent: 'builder', prompt: 'w', depends_on: [] }]);
+    await dispatchNative(h, workflow_id);
+    const out = JSON.parse(
+      await h.call('harness_task_complete', {
+        task_id: task_ids[0], session_id: 'ses_failres', status: 'failed', error: 'nope', result: 'partial',
+      }),
+    );
+    expect(out.status).toBe('failed');
+    expect(setResult).toHaveBeenCalledWith(task_ids[0], 'partial');
+    expect(setResult.mock.invocationCallOrder[0]).toBeLessThan(failTask.mock.invocationCallOrder[0]);
+  });
+
+  it('a throwing set_task_result does not break completion', async () => {
+    const h = await fresh();
+    vi.spyOn(DagEngine.prototype, 'set_task_result').mockImplementation(() => {
+      throw new Error('engine refused');
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { workflow_id, task_ids } = await submit(h, [{ agent: 'builder', prompt: 'w', depends_on: [] }]);
+    await dispatchNative(h, workflow_id);
+    const done = await complete(h, task_ids[0], 'ses_throw', { result: 'final' });
+    expect(done.status).toBe('done');
+    const state = JSON.parse(await h.call('harness_state', { workflow_id }));
+    expect(state.snapshot.status.type).toBe('done');
+  });
+
+  it('never blocks dispatch when reading dependency results throws', async () => {
+    const h = await fresh();
+    vi.spyOn(DagEngine.prototype, 'get_dependency_results').mockImplementation(() => {
+      throw new Error('boom');
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { workflow_id, task_ids } = await submit(h, [
+      { agent: 'explorer', prompt: 'map', depends_on: [] },
+      { agent: 'builder', prompt: 'build', depends_on: [0] },
+    ]);
+    await dispatchNative(h, workflow_id);
+    await complete(h, task_ids[0], 'ses_boom_dep', { result: 'R' });
+    await tickOnce();
+    const ready = JSON.parse(await h.call('harness_dispatch_tasks', { workflow_id, timeout_ms: 0 }));
+    expect(ready.tasks[0].prompt).toBe(`${preambleFor(undefined, 'builder')}\nbuild`);
+  });
+});
+
 // ─── auto-trace on task completion ──────────────────────────────────────────
 
 describe('harness_task_complete — auto-trace with card_id', () => {

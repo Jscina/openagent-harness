@@ -133,8 +133,11 @@ REPEAT:
           task_id: <task.task_id from step 3>,
           session_id: <extracted session_id>,
           status: "done" | "failed",
-          error: <error message if failed>
+          error: <error message if failed>,
+          result: <the subagent's final text: the body of the <subagent ...>...</subagent> block>
         })
+        ALWAYS pass `result`, for done and failed tasks alike. Dependent tasks
+        receive it in their <upstream-results> block; without it they see no result.
 
   5. Go to step 1.
 ```

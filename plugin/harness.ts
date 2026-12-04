@@ -42,7 +42,7 @@
  *      c. When each subagent call returns, read the child session id from the
  *         `sessionID` attribute of `<subagent sessionID="ses_…" state="…">`
  *         (or from "Subagent failed (sessionID: ses_…)" when it errored).
- *      d. harness_task_complete({ task_id, session_id, status: "done" | "failed" })
+ *      d. harness_task_complete({ task_id, session_id, status: "done" | "failed", result })
  *   3. harness_state({ workflow_id }) for final results.
  *
  * Task outcomes (harness_task_complete and the event-driven path) are
@@ -105,6 +105,12 @@ import {
   buildTaskMemoryPreamble,
   hasMemoryPreamble,
 } from "./memory.js";
+import {
+  type UpstreamEntry,
+  buildUpstreamBlock,
+  hasUpstreamResults,
+  insertUpstreamBlock,
+} from "./upstream.js";
 import { assertMemoryAccess, memoryAckRequiredMessage } from "./memory-access.js";
 import {
   type JsonSchema,
@@ -148,6 +154,7 @@ interface ReadyTask {
   existing_session_id?: string | null;
   workflow_id?: string | null;
   card_id?: string | null;
+  depends_on?: string[];
 }
 
 /** The subset of a DAG task the plugin reads back for tracing. */
@@ -349,6 +356,32 @@ export default Plugin.define({
       }
     };
 
+    const withUpstreamResults = (
+      prompt: string,
+      task: { id: string; depends_on?: string[] | null },
+    ): string => {
+      try {
+        if (Array.isArray(task.depends_on) && task.depends_on.length === 0) {
+          return prompt;
+        }
+        if (hasUpstreamResults(prompt)) return prompt;
+        const deps = JSON.parse(
+          dag.get_dependency_results(task.id),
+        ) as UpstreamEntry[];
+        const entries = deps.map((d) => {
+          if (d.result) return d;
+          const view = JSON.parse(dag.get_task(d.task_id)) as {
+            output?: string | null;
+          } | null;
+          return { ...d, output: view?.output ?? null };
+        });
+        return insertUpstreamBlock(prompt, buildUpstreamBlock(entries));
+      } catch (e) {
+        console.error("[harness] upstream results skipped (non-fatal):", e);
+        return prompt;
+      }
+    };
+
     const getTaskView = (taskId: string): TaskView | null => {
       try {
         return JSON.parse(dag.get_task(taskId)) as TaskView | null;
@@ -483,7 +516,7 @@ export default Plugin.define({
             await sendMessage(
               client,
               sessionId,
-              withMemoryPreamble(task.prompt, task),
+              withMemoryPreamble(withUpstreamResults(task.prompt, task), task),
               task.model,
               task.agent,
             );
@@ -862,7 +895,8 @@ export default Plugin.define({
         "When the subagent call returns, read the child session id from the sessionID",
         "attribute of its '<subagent sessionID=\"ses_...\" state=\"completed\">' output",
         "(or from 'Subagent failed (sessionID: ses_...)' if it errored), then call",
-        "harness_task_complete for that task.",
+        "harness_task_complete for that task, always passing the subagent's final text",
+        "(the body of the '<subagent ...>...</subagent>' block) as result.",
         "Repeat until status is 'done', 'failed' or 'cancelled'.",
       ].join("\n"),
       input: obj({
@@ -900,7 +934,7 @@ export default Plugin.define({
               tasks: tasks.map((t) => ({
                 task_id: t.id,
                 agent: t.agent ?? "builder",
-                prompt: withMemoryPreamble(t.prompt, {
+                prompt: withMemoryPreamble(withUpstreamResults(t.prompt, t), {
                   card_id: t.card_id,
                   agent: t.agent ?? "builder",
                 }),
@@ -930,6 +964,7 @@ export default Plugin.define({
       session_id: string;
       status: "done" | "failed";
       error?: string;
+      result?: string;
     }>({
       name: "harness_task_complete",
       description: [
@@ -942,17 +977,22 @@ export default Plugin.define({
         "               'Subagent failed (sessionID: ses_...)'",
         "  status    — 'done' if the subagent call succeeded, 'failed' if it errored",
         "  error     — (optional) error message when status is 'failed'",
+        "  result    — the subagent's final text: the body of the",
+        "              '<subagent ...>...</subagent>' block returned by the subagent",
+        "              tool. ALWAYS pass it; dependent tasks receive it in their",
+        "              <upstream-results> block.",
         "",
-        "This call links the session to the DAG task, replays any already-received",
-        "idle / error events, and advances the workflow.",
+        "This call links the session to the DAG task, records the result, replays any",
+        "already-received idle / error events, and advances the workflow.",
       ].join("\n"),
       input: obj({
         task_id: str(),
         session_id: str(),
         status: enumOf("done", "failed"),
         error: optional(str()),
+        result: optional(str()),
       }),
-      async execute({ task_id, session_id, status, error }) {
+      async execute({ task_id, session_id, status, error, result: finalText }) {
         // Register the session → task mapping in the DAG.
         // bindSessionOrCleanup checks dag.task_started()'s return value
         // for us: it's false when the task is already terminal —
@@ -979,6 +1019,17 @@ export default Plugin.define({
             message:
               "task was already cancelled (or otherwise terminal); result discarded",
           });
+        }
+
+        if (finalText) {
+          try {
+            dag.set_task_result(task_id, finalText);
+          } catch (e) {
+            console.error(
+              `[harness] set_task_result skipped for ${task_id} (non-fatal):`,
+              e,
+            );
+          }
         }
 
         if (status === "done") {

@@ -55,9 +55,11 @@ One tool: `submit_review`.
 
 MUST call `submit_review` with findings.
 
+The <upstream-results> block lists the tasks you are reviewing. Call submit_review once per reviewed builder task, using its task_id from that block. Keep harness_state as the fallback when the block is absent.
+
 Approval:
 
-- task_id: the task ID (provided in context or from harness_state)
+- task_id: the task ID (from the <upstream-results> block, or from harness_state)
 - status: "approved"
 - summary: Brief confirmation (e.g., "All checks pass, implementation is correct")
 - findings: omit or empty array

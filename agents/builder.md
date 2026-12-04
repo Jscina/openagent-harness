@@ -35,6 +35,8 @@ Before writing or delegating:
 3. Spawn `@vision` if visual assets involved
 4. Run in parallel — don't wait
 
+If upstream explorer or researcher results are present in the <upstream-results> block, use them before spawning a duplicate `@explorer`.
+
 After gathering context:
 
 1. Apply `git-workflow` skill if the fix is complex and requires multiple parallel agents — create worktrees before spawning juniors
