@@ -12,6 +12,7 @@ export class DagEngine {
     cancel_workflow(id: string): string;
     discard_plan_draft(plan_id: string): string;
     fail_task(id: string, reason: string): string;
+    get_dependency_results(task_id: string): string;
     /**
      * Plan-level card id bound to a draft, or `undefined` when unbound/unknown.
      */
@@ -24,6 +25,7 @@ export class DagEngine {
     list_workflow_summaries(): string;
     constructor();
     process_event(event_type: string, session_id: string, payload_json: string): string;
+    set_task_result(task_id: string, text: string): void;
     submit_review(task_id: string, review_json: string): string;
     submit_workflow(tasks_json: string, parent_session_id?: string | null, card_id?: string | null): string;
     task_started(task_id: string, session_id: string): boolean;
@@ -49,6 +51,7 @@ export interface InitOutput {
     readonly wasmdagengine_cancel_workflow: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmdagengine_discard_plan_draft: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmdagengine_fail_task: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly wasmdagengine_get_dependency_results: (a: number, b: number, c: number) => [number, number];
     readonly wasmdagengine_get_plan_card_id: (a: number, b: number, c: number) => [number, number];
     readonly wasmdagengine_get_plan_draft: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmdagengine_get_task: (a: number, b: number, c: number) => [number, number];
@@ -58,6 +61,7 @@ export interface InitOutput {
     readonly wasmdagengine_list_workflow_summaries: (a: number) => [number, number];
     readonly wasmdagengine_new: () => number;
     readonly wasmdagengine_process_event: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly wasmdagengine_set_task_result: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly wasmdagengine_submit_review: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmdagengine_submit_workflow: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmdagengine_task_started: (a: number, b: number, c: number, d: number, e: number) => number;

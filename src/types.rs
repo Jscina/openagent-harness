@@ -51,6 +51,8 @@ pub struct Task {
     pub review: Option<ReviewFeedback>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +189,7 @@ pub(crate) struct ReadyTask {
     pub workflow_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_id: Option<String>,
+    pub depends_on: Vec<String>,
 }
 
 /// Instructs the plugin to reuse a completed task's session for a downstream task

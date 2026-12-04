@@ -120,6 +120,16 @@ mod wasm {
                 .map_err(|e| JsValue::from_str(&e))
         }
 
+        pub fn set_task_result(&mut self, task_id: &str, text: &str) -> Result<(), JsValue> {
+            self.0
+                .set_task_result(task_id, text)
+                .map_err(|e| JsValue::from_str(&e))
+        }
+
+        pub fn get_dependency_results(&self, task_id: &str) -> String {
+            self.0.get_dependency_results(task_id)
+        }
+
         pub fn cancel_task(&mut self, id: &str) -> Result<String, JsValue> {
             self.0.cancel_task(id).map_err(|e| JsValue::from_str(&e))
         }

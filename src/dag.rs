@@ -131,6 +131,7 @@ impl DagEngine {
                         review: None,
                         card_id: normalize_card_id(task.card_id.as_deref())
                             .or_else(|| workflow_card_id.clone()),
+                        result: None,
                     },
                     depends_on: dep_ids,
                     workflow_id: Some(workflow_id.clone()),
@@ -220,6 +221,7 @@ impl DagEngine {
                     existing_session_id,
                     workflow_id,
                     card_id,
+                    depends_on: node.depends_on.clone(),
                 });
             }
         }
@@ -571,6 +573,53 @@ impl DagEngine {
         self.update_workflow_status(id);
 
         Ok(serde_json::json!({ "session_id": session_id }).to_string())
+    }
+
+    pub fn set_task_result(&mut self, task_id: &str, text: &str) -> Result<(), String> {
+        let node = self
+            .nodes
+            .get_mut(task_id)
+            .ok_or_else(|| format!("task {task_id} not found"))?;
+
+        if !matches!(node.task.status, TaskStatus::Running | TaskStatus::Done) {
+            return Err(format!(
+                "task {task_id} is {}, cannot set result",
+                Self::status_name(&node.task.status)
+            ));
+        }
+
+        node.task.result = Some(text.to_string());
+        Ok(())
+    }
+
+    pub fn get_dependency_results(&self, task_id: &str) -> String {
+        let Some(node) = self.nodes.get(task_id) else {
+            return "[]".to_string();
+        };
+        let results: Vec<serde_json::Value> = node
+            .depends_on
+            .iter()
+            .filter_map(|dep_id| self.nodes.get(dep_id))
+            .map(|dep| {
+                serde_json::json!({
+                    "task_id": dep.id,
+                    "agent": dep.task.agent,
+                    "status": Self::status_name(&dep.task.status),
+                    "result": dep.task.result,
+                })
+            })
+            .collect();
+        serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    fn status_name(status: &TaskStatus) -> &'static str {
+        match status {
+            TaskStatus::Pending => "pending",
+            TaskStatus::Running => "running",
+            TaskStatus::Done => "done",
+            TaskStatus::Failed(_) => "failed",
+            TaskStatus::Cancelled => "cancelled",
+        }
     }
 
     /// Store a `ReviewFeedback` on a completed task.
@@ -1216,6 +1265,237 @@ mod tests {
 
         let task: serde_json::Value = serde_json::from_str(&dag.get_task(task_id)).unwrap();
         assert_eq!(task["status"]["type"], "done");
+    }
+
+    fn submit_ids(dag: &mut DagEngine, tasks: serde_json::Value) -> Vec<String> {
+        let resp: serde_json::Value =
+            serde_json::from_str(&dag.submit_workflow(&tasks.to_string()).unwrap()).unwrap();
+        resp["task_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn start_and_finish(dag: &mut DagEngine, task_id: &str, session_id: &str) {
+        assert!(dag.task_started(task_id, session_id));
+        dag.process_event("session.idle", session_id, "null");
+    }
+
+    #[test]
+    fn set_task_result_on_running_task_round_trips() {
+        let mut dag = DagEngine::new();
+        let ids = submit_ids(
+            &mut dag,
+            serde_json::json!([
+                {"agent": "builder", "prompt": "p0", "depends_on": []},
+                {"agent": "consultant", "prompt": "p1", "depends_on": [0]},
+            ]),
+        );
+        dag.tick();
+        dag.task_started(&ids[0], "ses_0");
+        dag.set_task_result(&ids[0], "built it").unwrap();
+
+        let task: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[0])).unwrap();
+        assert_eq!(task["result"], "built it");
+
+        let deps: serde_json::Value =
+            serde_json::from_str(&dag.get_dependency_results(&ids[1])).unwrap();
+        assert_eq!(
+            deps,
+            serde_json::json!([{
+                "task_id": ids[0],
+                "agent": "builder",
+                "status": "running",
+                "result": "built it",
+            }])
+        );
+    }
+
+    #[test]
+    fn set_task_result_on_done_task_round_trips() {
+        let mut dag = DagEngine::new();
+        let ids = submit_ids(
+            &mut dag,
+            serde_json::json!([
+                {"agent": "builder", "prompt": "p0", "depends_on": []},
+                {"agent": "consultant", "prompt": "p1", "depends_on": [0]},
+            ]),
+        );
+        dag.tick();
+        start_and_finish(&mut dag, &ids[0], "ses_0");
+        dag.set_task_result(&ids[0], "final answer").unwrap();
+
+        let task: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[0])).unwrap();
+        assert_eq!(task["status"]["type"], "done");
+        assert_eq!(task["result"], "final answer");
+
+        let deps: serde_json::Value =
+            serde_json::from_str(&dag.get_dependency_results(&ids[1])).unwrap();
+        assert_eq!(deps[0]["status"], "done");
+        assert_eq!(deps[0]["result"], "final answer");
+    }
+
+    #[test]
+    fn set_task_result_rejects_pending_cancelled_and_unknown() {
+        let mut dag = DagEngine::new();
+        let ids = submit_ids(
+            &mut dag,
+            serde_json::json!([
+                {"agent": "a", "prompt": "p0", "depends_on": []},
+                {"agent": "b", "prompt": "p1", "depends_on": []},
+            ]),
+        );
+
+        let err = dag.set_task_result(&ids[0], "x").unwrap_err();
+        assert!(err.contains("pending"), "unexpected: {err}");
+
+        dag.cancel_task(&ids[1]).unwrap();
+        let err = dag.set_task_result(&ids[1], "x").unwrap_err();
+        assert!(err.contains("cancelled"), "unexpected: {err}");
+
+        let err = dag.set_task_result("ghost", "x").unwrap_err();
+        assert_eq!(err, "task ghost not found");
+
+        let task: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[0])).unwrap();
+        assert!(task.get("result").is_none());
+    }
+
+    #[test]
+    fn set_task_result_rejects_failed_task() {
+        let mut dag = DagEngine::new();
+        let ids = submit_ids(
+            &mut dag,
+            serde_json::json!([{"agent": "a", "prompt": "p0", "depends_on": []}]),
+        );
+        dag.tick();
+        dag.fail_task(&ids[0], "boom").unwrap();
+        let err = dag.set_task_result(&ids[0], "x").unwrap_err();
+        assert!(err.contains("failed"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn set_task_result_overwrites_previous_value() {
+        let mut dag = DagEngine::new();
+        let ids = submit_ids(
+            &mut dag,
+            serde_json::json!([{"agent": "a", "prompt": "p0", "depends_on": []}]),
+        );
+        dag.tick();
+        dag.set_task_result(&ids[0], "first").unwrap();
+        dag.set_task_result(&ids[0], "second").unwrap();
+
+        let task: serde_json::Value = serde_json::from_str(&dag.get_task(&ids[0])).unwrap();
+        assert_eq!(task["result"], "second");
+    }
+
+    #[test]
+    fn get_dependency_results_follows_declaration_order() {
+        let mut dag = DagEngine::new();
+        let ids = submit_ids(
+            &mut dag,
+            serde_json::json!([
+                {"agent": "a", "prompt": "p0", "depends_on": []},
+                {"agent": "b", "prompt": "p1", "depends_on": []},
+                {"agent": "c", "prompt": "p2", "depends_on": []},
+                {"agent": "d", "prompt": "p3", "depends_on": [2, 0, 1]},
+            ]),
+        );
+        dag.tick();
+        dag.set_task_result(&ids[2], "from c").unwrap();
+
+        let deps: serde_json::Value =
+            serde_json::from_str(&dag.get_dependency_results(&ids[3])).unwrap();
+        let order: Vec<&str> = deps
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["task_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            order,
+            vec![ids[2].as_str(), ids[0].as_str(), ids[1].as_str()]
+        );
+        assert_eq!(deps[0]["agent"], "c");
+        assert_eq!(deps[0]["result"], "from c");
+        assert!(deps[1]["result"].is_null());
+        assert_eq!(deps[1]["status"], "running");
+    }
+
+    #[test]
+    fn get_dependency_results_is_direct_only() {
+        let mut dag = DagEngine::new();
+        let ids = submit_ids(
+            &mut dag,
+            serde_json::json!([
+                {"agent": "a", "prompt": "p0", "depends_on": []},
+                {"agent": "b", "prompt": "p1", "depends_on": [0]},
+                {"agent": "c", "prompt": "p2", "depends_on": [1]},
+            ]),
+        );
+
+        let deps: serde_json::Value =
+            serde_json::from_str(&dag.get_dependency_results(&ids[2])).unwrap();
+        let deps = deps.as_array().unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0]["task_id"], ids[1]);
+        assert_eq!(deps[0]["status"], "pending");
+
+        let root: serde_json::Value =
+            serde_json::from_str(&dag.get_dependency_results(&ids[0])).unwrap();
+        assert_eq!(root, serde_json::json!([]));
+    }
+
+    #[test]
+    fn get_dependency_results_unknown_task_is_empty_array() {
+        let dag = DagEngine::new();
+        assert_eq!(dag.get_dependency_results("ghost"), "[]");
+    }
+
+    #[test]
+    fn tick_ready_task_carries_depends_on() {
+        let mut dag = DagEngine::new();
+        let ids = submit_ids(
+            &mut dag,
+            serde_json::json!([
+                {"agent": "a", "prompt": "p0", "depends_on": []},
+                {"agent": "b", "prompt": "p1", "depends_on": []},
+                {"agent": "c", "prompt": "p2", "depends_on": [1, 0]},
+            ]),
+        );
+
+        let ready: serde_json::Value = serde_json::from_str(&dag.tick()).unwrap();
+        let ready = ready.as_array().unwrap();
+        assert_eq!(ready.len(), 2);
+        for task in ready {
+            assert_eq!(task["depends_on"], serde_json::json!([]));
+        }
+
+        start_and_finish(&mut dag, &ids[0], "ses_0");
+        start_and_finish(&mut dag, &ids[1], "ses_1");
+
+        let ready: serde_json::Value = serde_json::from_str(&dag.tick()).unwrap();
+        assert_eq!(ready[0]["id"], ids[2]);
+        assert_eq!(ready[0]["depends_on"], serde_json::json!([ids[1], ids[0]]));
+    }
+
+    #[test]
+    fn task_result_is_optional_in_json() {
+        let legacy = serde_json::json!({
+            "id": "t1",
+            "prompt": "p",
+            "model": "m",
+            "agent": "a",
+            "session_id": null,
+            "status": {"type": "pending"},
+            "output": null,
+        });
+        let task: Task = serde_json::from_value(legacy).unwrap();
+        assert!(task.result.is_none());
+
+        let encoded = serde_json::to_value(&task).unwrap();
+        assert!(encoded.get("result").is_none());
     }
 
     #[test]
