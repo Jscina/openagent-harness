@@ -14,9 +14,19 @@
 # Recompile the Rust DAG state machine to WASM and regenerate the JS/TS glue
 # files that plugin/harness.ts imports at runtime.
 #
-# Requires: wasm-pack  (cargo install wasm-pack)
+# Requires: wasm-pack 0.14.0  (cargo install wasm-pack --version 0.14.0 --locked)
+# and the Rust toolchain pinned in rust-toolchain.toml.
+
+CARGO_HOME ?= $(HOME)/.cargo
+RUST_SYSROOT = $(shell rustc --print sysroot)
+RUST_COMMIT = $(shell rustc -vV | sed -n 's/^commit-hash: //p')
+# Panic locations embed absolute source paths; remap them so the committed .wasm is host-independent.
+WASM_RUSTFLAGS = --remap-path-prefix=$(CURDIR)=/build \
+	--remap-path-prefix=$(CARGO_HOME)=/cargo \
+	--remap-path-prefix=$(RUST_SYSROOT)/lib/rustlib/src/rust=/rustc/$(RUST_COMMIT)
+
 wasm:
-	wasm-pack build --target web --out-dir plugin/wasm
+	RUSTFLAGS="$(WASM_RUSTFLAGS)" wasm-pack build --target web --out-dir plugin/wasm
 	rm -f plugin/wasm/.gitignore plugin/wasm/package.json plugin/wasm/README.md
 	@echo "✓  WASM rebuilt → plugin/wasm/"
 

@@ -13,21 +13,38 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
 
       - name: Install wasm-pack
-        run: cargo install wasm-pack
+        run: cargo install wasm-pack --version 0.14.0 --locked
 
       - name: Build WASM
         run: make wasm
+
+      - name: Check committed WASM is up to date
+        run: git diff --exit-code plugin/wasm/
 
       - name: Run Tests
         run: cargo test
 
       - name: Run Clippy
         run: cargo clippy -- -D warnings
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 25
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+
+      - name: Install plugin dependencies
+        run: npm --prefix plugin ci
+
+      - name: Run plugin tests
+        run: npm --prefix plugin test
 
       - name: Package Plugin
         run: |
