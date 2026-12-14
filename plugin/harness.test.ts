@@ -38,7 +38,7 @@ vi.mock('./memory.js', () => ({
 import harnessPlugin from './harness.js';
 import { DagEngine } from './wasm/openagent_harness.js';
 import { loadPlanArtifact, savePlanArtifact } from './plans.js';
-import { MEMORY_TOOL_ACCESS } from './memory-access.js';
+import { MEMORY_TOOL_ACCESS, memoryAckRequiredMessage } from './memory-access.js';
 import {
   createCard as createCardImport,
   appendTrace as appendTraceImport,
@@ -679,12 +679,255 @@ describe('plan_task / save_plan tools', () => {
   });
 });
 
+// ─── edit_plan ──────────────────────────────────────────────────────────────
+
+describe('edit_plan tool', () => {
+  let planTmpDir: string;
+  const planner = () => makeContext('planner');
+  const edit = async (input: Record<string, unknown>) =>
+    JSON.parse(await callTool('edit_plan', input, planner()));
+
+  async function buildSavedPlan(cardId?: string) {
+    const first = JSON.parse(
+      await callTool(
+        'plan_task',
+        { agent: 'explorer', prompt: 'map the repo', depends_on: [], ...(cardId ? { card_id: cardId } : {}) },
+        planner(),
+      ),
+    );
+    const planId = first.plan_id as string;
+    await callTool('plan_task', { agent: 'builder', prompt: 'build the parser module', depends_on: [0], plan_id: planId }, planner());
+    await callTool('plan_task', { agent: 'consultant', prompt: 'review the build', depends_on: [1], plan_id: planId }, planner());
+    await callTool('save_plan', { plan_id: planId, summary: ['original'], recommendations: ['keep it small'] }, planner());
+    return planId;
+  }
+
+  beforeEach(() => {
+    planTmpDir = mkdtempSync(join(tmpdir(), 'harness-edit-plan-test-'));
+    vi.spyOn(process, 'cwd').mockReturnValue(planTmpDir);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    rmSync(planTmpDir, { recursive: true, force: true });
+  });
+
+  it('rejects a non-planner agent before checking the memory acknowledgement', async () => {
+    await expect(
+      callTool('edit_plan', { plan_id: 'p', operation: 'view' }, makeContext('orchestrator', 'ses_never_acked')),
+    ).rejects.toThrow('edit_plan can only be executed by the planner agent');
+  });
+
+  it('rejects a planner session that has not called memory_context', async () => {
+    await expect(
+      callTool('edit_plan', { plan_id: 'p', operation: 'view' }, makeContext('planner', 'ses_never_acked')),
+    ).rejects.toThrow(memoryAckRequiredMessage('edit_plan'));
+  });
+
+  it('edits an in-memory draft built by plan_task before it is saved', async () => {
+    const first = JSON.parse(await callTool('plan_task', { agent: 'explorer', prompt: 'map', depends_on: [] }, planner()));
+    const planId = first.plan_id as string;
+
+    const out = await edit({ plan_id: planId, operation: 'update', index: 0, prompt: 'map everything', model: 'anthropic/x' });
+    expect(out).toMatchObject({
+      plan_id: planId,
+      operation: 'update',
+      task_count: 1,
+      loaded_from_saved_plan: false,
+      task: { index: 0, agent: 'explorer', model: 'anthropic/x', depends_on: [], prompt: 'map everything' },
+    });
+    expect(out).not.toHaveProperty('saved_summary');
+    expect(out.note).toContain(`save_plan with plan_id '${planId}'`);
+
+    await callTool('save_plan', { plan_id: planId, summary: ['s'] }, planner());
+    expect(loadPlanArtifact(planId).tasks).toEqual([
+      { agent: 'explorer', prompt: 'map everything', depends_on: [], model: 'anthropic/x' },
+    ]);
+  });
+
+  it('reloads a saved plan, applies view/update/insert/remove and re-saves in place', async () => {
+    const planId = await buildSavedPlan();
+    const createdAt = loadPlanArtifact(planId).created_at;
+    vi.setSystemTime(new Date(Date.now() + 60_000));
+
+    const viewed = await edit({ plan_id: planId, operation: 'view' });
+    expect(viewed).toMatchObject({
+      plan_id: planId,
+      operation: 'view',
+      task_count: 3,
+      loaded_from_saved_plan: true,
+      saved_summary: ['original'],
+      saved_recommendations: ['keep it small'],
+    });
+    expect(viewed.tasks.map((t: any) => [t.index, t.agent, t.depends_on])).toEqual([
+      [0, 'explorer', []],
+      [1, 'builder', [0]],
+      [2, 'consultant', [1]],
+    ]);
+    expect(viewed).not.toHaveProperty('task');
+
+    const updated = await edit({ plan_id: planId, operation: 'update', index: 1, old_text: 'parser', new_text: 'lexer' });
+    expect(updated.loaded_from_saved_plan).toBe(false);
+    expect(updated).not.toHaveProperty('saved_summary');
+    expect(updated.task.prompt).toBe('build the lexer module');
+
+    const inserted = await edit({ plan_id: planId, operation: 'insert', index: 1, agent: 'researcher', prompt: 'read docs', depends_on: [0] });
+    expect(inserted.task_count).toBe(4);
+    expect(inserted.tasks.map((t: any) => [t.agent, t.depends_on])).toEqual([
+      ['explorer', []],
+      ['researcher', [0]],
+      ['builder', [0]],
+      ['consultant', [2]],
+    ]);
+
+    await edit({ plan_id: planId, operation: 'update', index: 1, depends_on: [] });
+    await edit({ plan_id: planId, operation: 'update', index: 2, depends_on: [1] });
+    const removed = await edit({ plan_id: planId, operation: 'remove', index: 0 });
+    expect(removed).toMatchObject({
+      operation: 'remove',
+      task_count: 3,
+      message: 'removed task 0; former indices 1..3 are now 0..2; depends_on values > 0 were decremented by 1',
+    });
+    expect(removed).not.toHaveProperty('task');
+
+    const saved = JSON.parse(await callTool('save_plan', { plan_id: planId, summary: ['edited'] }, planner()));
+    expect(saved).toMatchObject({ plan_id: planId, task_count: 3, summary: ['edited'] });
+
+    const artifact = loadPlanArtifact(planId);
+    expect(artifact.id).toBe(planId);
+    expect(artifact.created_at).toBe(createdAt);
+    expect(artifact.created_at).not.toBe(new Date().toISOString());
+    expect(artifact.summary).toEqual(['edited']);
+    expect(artifact.tasks).toEqual([
+      { agent: 'researcher', prompt: 'read docs', depends_on: [] },
+      { agent: 'builder', prompt: 'build the lexer module', depends_on: [0] },
+      { agent: 'consultant', prompt: 'review the build', depends_on: [1] },
+    ]);
+  });
+
+  it('remaps depends_on through a mid-plan insert and a remove', async () => {
+    const planId = await buildSavedPlan();
+
+    await edit({ plan_id: planId, operation: 'insert', index: 1, agent: 'researcher', prompt: 'read docs', depends_on: [0] });
+    const removed = await edit({ plan_id: planId, operation: 'remove', index: 3 });
+    expect(removed.message).toBe('removed task 3 (the last task); no indices shifted');
+    const reinserted = await edit({ plan_id: planId, operation: 'insert', index: 3, agent: 'consultant', prompt: 'final review', depends_on: [1, 2] });
+    expect(reinserted.message).toBe('inserted task 3 at the end; no indices shifted');
+
+    await callTool('save_plan', { plan_id: planId, summary: ['remapped'] }, planner());
+    expect(loadPlanArtifact(planId).tasks.map((t) => t.depends_on)).toEqual([[], [0], [0], [1, 2]]);
+  });
+
+  it('keeps the card binding through reload, edit and save, including on inserted tasks', async () => {
+    const planId = await buildSavedPlan('CARD-EDIT');
+
+    const viewed = await edit({ plan_id: planId, operation: 'view' });
+    expect(viewed.card_id).toBe('CARD-EDIT');
+
+    await edit({ plan_id: planId, operation: 'insert', index: 3, agent: 'docs-writer', prompt: 'write docs', depends_on: [1] });
+    await edit({ plan_id: planId, operation: 'update', index: 0, prompt: 'map it all' });
+    await callTool('save_plan', { plan_id: planId, summary: ['carded'] }, planner());
+
+    const artifact = loadPlanArtifact(planId);
+    expect(artifact.card_id).toBe('CARD-EDIT');
+    expect(artifact.tasks.map((t) => t.card_id)).toEqual(['CARD-EDIT', 'CARD-EDIT', 'CARD-EDIT', 'CARD-EDIT']);
+    expect(artifact.tasks[0].prompt).toBe('map it all');
+  });
+
+  it('lets plan_task append to a draft that edit_plan loaded from a saved plan', async () => {
+    const planId = await buildSavedPlan();
+    await edit({ plan_id: planId, operation: 'view' });
+
+    const appended = JSON.parse(
+      await callTool('plan_task', { agent: 'docs-writer', prompt: 'docs', depends_on: [2], plan_id: planId }, planner()),
+    );
+    expect(appended).toMatchObject({ plan_id: planId, task_index: 3, task_count: 4 });
+  });
+
+  it('rejects removing a task with dependents, leaves the file unchanged and keeps the loaded draft editable', async () => {
+    const planId = await buildSavedPlan();
+    const before = loadPlanArtifact(planId);
+
+    await expect(edit({ plan_id: planId, operation: 'remove', index: 1 })).rejects.toThrow(
+      `edit_plan failed: plan draft '${planId}': cannot remove task 1 — tasks [2] depend on it; update their depends_on or remove them first`,
+    );
+    expect(loadPlanArtifact(planId)).toEqual(before);
+
+    const next = await edit({ plan_id: planId, operation: 'update', index: 2, agent: 'reviewer-two' });
+    expect(next.loaded_from_saved_plan).toBe(false);
+    expect(next.tasks[2].agent).toBe('reviewer-two');
+    expect(loadPlanArtifact(planId)).toEqual(before);
+  });
+
+  it('surfaces engine validation errors for bad edits', async () => {
+    const planId = await buildSavedPlan();
+
+    await expect(edit({ plan_id: planId, operation: 'update', index: 1, old_text: 'nope', new_text: 'x' })).rejects.toThrow(
+      `edit_plan failed: plan draft '${planId}': old_text was not found in the prompt of task 1 — view the task to copy the exact text`,
+    );
+    await expect(edit({ plan_id: planId, operation: 'remove', index: 2, agent: 'x' })).rejects.toThrow(
+      `edit_plan failed: plan draft '${planId}': field 'agent' does not apply to operation 'remove' (allowed fields: index)`,
+    );
+    await expect(edit({ plan_id: planId, operation: 'insert', index: 1, agent: 'a', prompt: 'p', depends_on: [1] })).rejects.toThrow(
+      `edit_plan failed: plan draft '${planId}': task 1 cannot have depends_on 1 — a task may only depend on earlier tasks (valid: 0..=0)`,
+    );
+  });
+
+  it('rejects an unknown plan_id that has neither a draft nor a saved plan', async () => {
+    await expect(edit({ plan_id: 'no-such-plan', operation: 'view' })).rejects.toThrow(
+      "edit_plan failed: no plan 'no-such-plan' exists — there is neither an in-memory draft nor a saved plan with this id; build new plans with plan_task",
+    );
+  });
+
+  it('rejects invalid and empty plan ids', async () => {
+    await expect(edit({ plan_id: '../escape', operation: 'view' })).rejects.toThrow(
+      'invalid plan artifact id: ../escape (must not contain "/", "\\" or "..")',
+    );
+    await expect(edit({ plan_id: 'a/b', operation: 'view' })).rejects.toThrow('invalid plan artifact id: a/b');
+    await expect(edit({ plan_id: '  ', operation: 'view' })).rejects.toThrow(
+      'edit_plan failed: plan_id must not be empty — pass the plan_id of an existing plan',
+    );
+  });
+
+  it('rejects a saved plan with a forward dependency at load time and leaves no draft behind', async () => {
+    savePlanArtifact({
+      id: 'forward-dep',
+      created_at: '2026-01-01T00:00:00.000Z',
+      summary: ['s'],
+      tasks: [
+        { agent: 'builder', prompt: 'a', depends_on: [1] },
+        { agent: 'explorer', prompt: 'b', depends_on: [] },
+      ],
+    });
+    const message =
+      "edit_plan failed: plan 'forward-dep' task 0 has depends_on 1, which is not an earlier task (every dependency must be less than its task's index) — the plan cannot be loaded for editing";
+
+    await expect(edit({ plan_id: 'forward-dep', operation: 'view' })).rejects.toThrow(message);
+    await expect(edit({ plan_id: 'forward-dep', operation: 'view' })).rejects.toThrow(message);
+  });
+
+  it('submits the edited task list through plan_task -> save_plan -> edit_plan -> save_plan -> submit_plan', async () => {
+    const planId = await buildSavedPlan();
+    await edit({ plan_id: planId, operation: 'update', index: 2, prompt: 'review the lexer', model: 'openai/gpt-x' });
+    await callTool('save_plan', { plan_id: planId, summary: ['edited'] }, planner());
+
+    const { workflow_id } = JSON.parse(await callTool('submit_plan', { plan_id: planId }, makeContext('orchestrator')));
+    const snap = JSON.parse(await callTool('harness_state', { workflow_id })).snapshot;
+    expect(snap.tasks.map((t: any) => [t.agent, t.model ?? null, t.prompt_preview])).toEqual([
+      ['explorer', null, 'map the repo'],
+      ['builder', null, 'build the parser module'],
+      ['consultant', 'openai/gpt-x', 'review the lexer'],
+    ]);
+  });
+});
+
 // ─── v2 entrypoint & tool registration ─────────────────────────────────────
 
 const EXPECTED_TOOLS = [
   'submit_workflow',
   'plan_task',
   'save_plan',
+  'edit_plan',
   'submit_plan',
   'harness_state',
   'harness_cancel',
@@ -703,7 +946,7 @@ describe('plugin entrypoint (v2)', () => {
     expect(typeof (harnessPlugin as any).setup).toBe('function');
   });
 
-  it('registers exactly the 13 un-namespaced tools via ctx.tool.transform', () => {
+  it('registers exactly the 14 un-namespaced tools via ctx.tool.transform', () => {
     expect([...harness.tools.keys()].sort()).toEqual([...EXPECTED_TOOLS].sort());
     expect(harness.counts.transform).toBe(1);
     for (const tool of harness.tools.values()) {
@@ -749,6 +992,13 @@ describe('plugin entrypoint (v2)', () => {
     expect(t('plan_task').required).toEqual(['agent', 'prompt']);
     expect(Object.keys(t('plan_task').properties)).toEqual(['agent', 'prompt', 'depends_on', 'model', 'plan_id', 'card_id']);
     expect(t('save_plan').required).toEqual(['plan_id', 'summary']);
+    expect(t('edit_plan').required).toEqual(['plan_id', 'operation']);
+    expect(Object.keys(t('edit_plan').properties)).toEqual([
+      'plan_id', 'operation', 'index', 'agent', 'prompt', 'old_text', 'new_text', 'model', 'depends_on',
+    ]);
+    expect(t('edit_plan').properties.operation).toEqual({ type: 'string', enum: ['view', 'update', 'insert', 'remove'] });
+    expect(t('edit_plan').properties.index).toEqual({ type: 'integer', minimum: 0 });
+    expect(t('edit_plan').properties.depends_on).toEqual({ type: 'array', items: { type: 'number' } });
     expect(t('submit_plan').required).toEqual(['plan_id']);
     expect(t('harness_state').required).toBeUndefined();
     expect(t('harness_cancel').required).toBeUndefined();
@@ -1261,6 +1511,24 @@ describe('memory_context acknowledgement gate', () => {
     await expect(h.call('plan_task', task, orch())).rejects.toThrow(
       'plan_task can only be executed by the planner agent',
     );
+    await expect(h.call('edit_plan', { plan_id: 'p', operation: 'view' }, orch())).rejects.toThrow(
+      'edit_plan can only be executed by the planner agent',
+    );
+  });
+
+  it('blocks edit_plan before memory_context and allows it after a card-less call', async () => {
+    savePlanArtifact({
+      id: 'ack-edit',
+      created_at: '2026-01-01T00:00:00.000Z',
+      summary: ['s'],
+      tasks: [{ agent: 'builder', prompt: 'x', depends_on: [] }],
+    });
+    await expect(h.call('edit_plan', { plan_id: 'ack-edit', operation: 'view' }, planner())).rejects.toThrow(
+      /^edit_plan requires memory_context.*memory_context\(\{\}\)/,
+    );
+    await h.call('memory_context', {}, planner());
+    const out = JSON.parse(await h.call('edit_plan', { plan_id: 'ack-edit', operation: 'view' }, planner()));
+    expect(out).toMatchObject({ task_count: 1, loaded_from_saved_plan: true });
   });
 
   it('blocks submit_workflow before memory_context and allows it after a card-less call', async () => {

@@ -69,19 +69,19 @@ Classify every request silently. Act. No narration.
 
 Pipeline:
 
-1. Spawn `@planner` with the full request (and the card id or "no card"). Wait for its JSON output.
+1. Spawn `@planner` with the full request (and the card id or "no card"). Wait for its JSON output. Plans are edited only by the planner via `edit_plan`; never edit `.opencode/plans/*.json` yourself.
 2. If planner returns `{"error": "..."}`, tell the user what is missing. Stop.
 3. Expect planner JSON: `plan_id`, `summary`, optional `recommendations`, `task_count`.
 4. Present summary. Present recommendations if any.
 5. Use the `question` tool to ask the user: "Execute this plan?" with options ["Yes, execute", "No, cancel", "Let me modify the request"].
 6. If user says "No, cancel" — acknowledge and stop.
-7. If user says "Let me modify the request" — ask what they want to change, then go back to step 1 with the modified request.
+7. If user says "Let me modify the request" — ask what they want to change, then spawn `@planner` with: the existing `plan_id` (from its JSON output), the original request, the requested change, and the card id or "no card". Tell it to apply the change to the existing plan with `edit_plan` and re-save under the same `plan_id` (it may still rebuild if the request changed fundamentally). Then continue from step 2 with its output, using whatever `plan_id` it returns. Never call `submit_plan` for a modified plan without the planner's new JSON output AND fresh user approval.
 8. If user says "Yes, execute" — call `submit_plan` with `{ plan_id, native_dispatch: true }`.
 9. Execute the workflow using the **native dispatch loop** (see below).
 10. When loop ends:
     - "done": call `harness_state` with workflow_id, check consultant results. Report success or findings. Include, verbatim, each builder's list of new tests and patterns introduced and the existing file each was modeled on.
     - "failed" with a `status.reason` that starts with `review blocked:`: a consultant blocked the work. Call `harness_state` with workflow_id, find the task whose `review.status` is `blocked`, and report its `review.summary` and every entry in `review.findings` (message, file, line, severity) to the user. Then use the `question` tool to offer exactly two options: "Re-plan with these findings" and "Stop".
-      - "Re-plan with these findings": go back to step 1 with the original request plus the review summary and findings appended.
+      - "Re-plan with these findings": spawn `@planner` with the failed workflow's `plan_id`, the original request, the review summary and findings, the card id or "no card", and a per-task status list of the failed workflow (task index, agent, status — from `harness_state` or your dispatch-loop records) so it knows which work already completed. Tell it to edit the existing plan with `edit_plan` rather than rebuild, noting that the edited plan is submitted as a new workflow in which every remaining task runs again. Then continue from step 2 with its output.
       - "Stop": acknowledge and stop.
     - "failed" for any other reason: call `harness_state` with workflow_id, find failed task, report what/why.
     - "cancelled": report that the workflow was cancelled (by `harness_cancel`) and stop.

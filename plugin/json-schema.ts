@@ -12,6 +12,7 @@ type Optional = JsonSchema & { [OPTIONAL]: true };
 
 export const str = (): JsonSchema => ({ type: "string" });
 export const num = (): JsonSchema => ({ type: "number" });
+export const nonNegativeInt = (): JsonSchema => ({ type: "integer", minimum: 0 });
 export const bool = (): JsonSchema => ({ type: "boolean" });
 export const arr = (items: JsonSchema): JsonSchema => ({ type: "array", items });
 export const enumOf = (...values: string[]): JsonSchema => ({

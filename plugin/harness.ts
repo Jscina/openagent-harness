@@ -28,8 +28,9 @@
  * Protocol (orchestrator side):
  *   0. memory_context(...) — acknowledgement gate. Call it with `cardId` when
  *      the user supplied a ticket, or with no args (no-card / system-level
- *      mode). plan_task (planner), submit_plan and submit_workflow
- *      (orchestrator) throw until the calling session has done so.
+ *      mode). plan_task and edit_plan (planner), submit_plan and
+ *      submit_workflow (orchestrator) throw until the calling session has
+ *      done so.
  *   1. submit_plan({ plan_id, native_dispatch: true }) → { workflow_id }
  *      (the plan's optional card_id is bound to the workflow and its tasks)
  *   2. LOOP until status is "done", "failed", or "cancelled":
@@ -70,13 +71,18 @@ import {
   initSync,
 } from "./wasm/openagent_harness.js";
 
-import type { EventResult, WorkflowTaskInput } from "./types.js";
+import type {
+  EventResult,
+  PlanArtifact,
+  WorkflowTaskInput,
+} from "./types.js";
 import { extractErrorMessage } from "./errors.js";
 import { installAgentsInto } from "./agent-install.js";
 import {
   createPlanArtifact,
   savePlanArtifact,
   loadPlanArtifact,
+  isPlanNotFoundError,
   validatePlanId,
 } from "./plans.js";
 import {
@@ -120,6 +126,7 @@ import {
   arr,
   bool,
   enumOf,
+  nonNegativeInt,
   num,
   obj,
   optional,
@@ -673,7 +680,7 @@ export default Plugin.define({
     }>({
       name: "save_plan",
       description:
-        "Planner-only: finalize an in-progress plan draft (built via plan_task) into a persisted artifact under .opencode/plans and return its reference metadata.",
+        "Planner-only: finalize an in-progress plan draft (built via plan_task or edited via edit_plan) into a persisted artifact under .opencode/plans and return its reference metadata. Saving an edited plan under its existing plan_id overwrites that artifact in place, keeping its created_at and card binding.",
       input: obj({
         plan_id: str(),
         summary: arr(str()),
@@ -726,6 +733,145 @@ export default Plugin.define({
           summary: artifact.summary,
           recommendations: artifact.recommendations,
           ...(artifact.card_id ? { card_id: artifact.card_id } : {}),
+        });
+      },
+    });
+
+    defineTool<{
+      plan_id: string;
+      operation: "view" | "update" | "insert" | "remove";
+      index?: number;
+      agent?: string;
+      prompt?: string;
+      old_text?: string;
+      new_text?: string;
+      model?: string;
+      depends_on?: number[];
+    }>({
+      name: "edit_plan",
+      description: [
+        "Planner-only: make ONE targeted edit to a plan per call. Requires",
+        "memory_context to have been called earlier in this session (with or",
+        "without a cardId). Works on the in-memory draft for plan_id; if none",
+        "is in memory, the saved plan .opencode/plans/{plan_id}.json is loaded",
+        "first (an in-memory draft always wins, since it may hold unsaved",
+        "edits). The plan's card binding is kept and cannot be changed here.",
+        "Indices are 0-based. Operations (pass only the fields listed):",
+        "- view: optional index. Without index returns the task listing; with",
+        "  index also returns that task's full prompt.",
+        "- update: index plus at least one of agent, prompt, old_text+new_text,",
+        "  model, depends_on. Partial: omitted fields are left unchanged.",
+        "  Replace the whole prompt with prompt, OR find/replace with old_text",
+        "  + new_text (never both): old_text must occur exactly once in the",
+        "  current prompt; new_text may be empty to delete. model \"\" clears",
+        "  the model. depends_on replaces the whole list.",
+        "- insert: index (0..task_count; task_count appends), agent and",
+        "  prompt; optional model and depends_on. Tasks at index and later",
+        "  shift up by one and every depends_on value >= index is incremented.",
+        "- remove: index only. Rejected while other tasks depend on it (update",
+        "  or remove those first) and when it is the only task. Later tasks",
+        "  shift down by one and depends_on values > index are decremented.",
+        "depends_on is backward-only: every value must be less than the",
+        "task's own index. Every result returns the full, freshly re-indexed",
+        "task listing; after insert or remove, do not reuse indices from",
+        "earlier results. A rejected edit changes nothing. Edits live in",
+        "memory only until save_plan is called with the same plan_id.",
+      ].join("\n"),
+      input: obj({
+        plan_id: str(),
+        operation: enumOf("view", "update", "insert", "remove"),
+        index: optional(nonNegativeInt()),
+        agent: optional(str()),
+        prompt: optional(str()),
+        old_text: optional(str()),
+        new_text: optional(str()),
+        model: optional(str()),
+        depends_on: optional(arr(num())),
+      }),
+      async execute(
+        {
+          plan_id,
+          operation,
+          index,
+          agent,
+          prompt,
+          old_text,
+          new_text,
+          model,
+          depends_on,
+        },
+        context,
+      ) {
+        if (context.agent !== "planner") {
+          throw new Error(
+            "edit_plan can only be executed by the planner agent",
+          );
+        }
+        requireMemoryAck("edit_plan", context.sessionID);
+
+        if (typeof plan_id !== "string" || plan_id.trim() === "") {
+          throw new Error(
+            "edit_plan failed: plan_id must not be empty — pass the plan_id of an existing plan",
+          );
+        }
+        validatePlanId(plan_id);
+
+        const errorText = (e: unknown) =>
+          e instanceof Error ? e.message : String(e);
+
+        let saved: PlanArtifact | null = null;
+        if (!dag.has_plan_draft(plan_id)) {
+          try {
+            saved = loadPlanArtifact(plan_id);
+          } catch (e: unknown) {
+            if (isPlanNotFoundError(e, plan_id)) {
+              throw new Error(
+                `edit_plan failed: no plan '${plan_id}' exists — there is neither an in-memory draft nor a saved plan with this id; build new plans with plan_task`,
+              );
+            }
+            throw new Error(`edit_plan failed: ${errorText(e)}`);
+          }
+          try {
+            dag.load_plan_draft(
+              plan_id,
+              JSON.stringify(saved.tasks),
+              saved.card_id ?? null,
+            );
+          } catch (e: unknown) {
+            throw new Error(`edit_plan failed: ${errorText(e)}`);
+          }
+        }
+
+        const editJson = JSON.stringify({
+          operation,
+          ...(index !== undefined ? { index } : {}),
+          ...(agent !== undefined ? { agent } : {}),
+          ...(prompt !== undefined ? { prompt } : {}),
+          ...(old_text !== undefined ? { old_text } : {}),
+          ...(new_text !== undefined ? { new_text } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(depends_on !== undefined ? { depends_on } : {}),
+        });
+
+        let result: Record<string, unknown>;
+        try {
+          result = JSON.parse(dag.edit_plan_draft(plan_id, editJson));
+        } catch (e: unknown) {
+          throw new Error(`edit_plan failed: ${errorText(e)}`);
+        }
+
+        return JSON.stringify({
+          ...result,
+          loaded_from_saved_plan: saved !== null,
+          ...(saved
+            ? {
+                saved_summary: saved.summary,
+                ...(saved.recommendations
+                  ? { saved_recommendations: saved.recommendations }
+                  : {}),
+              }
+            : {}),
+          note: `Edits are held in memory only; call save_plan with plan_id '${plan_id}' to persist them.`,
         });
       },
     });
@@ -1266,7 +1412,7 @@ export default Plugin.define({
         "benchmarks.md. Omit cardId for no-card (system-level) work: returns",
         "system knowledge only and succeeds even if no corpus exists yet.",
         "Calling this tool (with or without cardId) also satisfies the",
-        "acknowledgement required before plan_task, submit_plan and",
+        "acknowledgement required before plan_task, edit_plan, submit_plan and",
         "submit_workflow. Use mode:'compact' (default) to prime a new session",
         "cheaply, or mode:'full' for the complete record.",
       ].join("\n"),

@@ -46,7 +46,7 @@ Every harness task prompt already begins with a `<memory-context>` block (card c
 has a `card_id`, else `system/` knowledge). Read it first; call the tool yourself when you need more
 depth (`mode: "full"`, specific `sections`).
 
-The planner's `plan_task` and the orchestrator's `submit_plan` / `submit_workflow` are rejected
+The planner's `plan_task` / `edit_plan` and the orchestrator's `submit_plan` / `submit_workflow` are rejected
 until that session has called `memory_context`. A call with no `cardId` satisfies the gate.
 
 Allowed for every agent except `builder-junior` (which relies on the injected preamble).

@@ -122,7 +122,7 @@ pub struct WorkflowSummary {
     pub card_id: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorkflowTaskInput {
     pub agent: String,
     pub prompt: String,

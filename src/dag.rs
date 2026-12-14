@@ -841,35 +841,7 @@ impl DagEngine {
 
         // Validation passed — now, and only now, get-or-insert the draft entry.
         if !self.plan_drafts.contains_key(&target_id) {
-            if self.plan_drafts.len() >= MAX_PLAN_DRAFTS
-                && let Some(evict_id) = self
-                    .plan_drafts
-                    .iter()
-                    // Primary key: least-recently-touched wins eviction (true LRU).
-                    // `last_touched_seq` values are already globally unique (drawn
-                    // from one monotonic counter), so `seq` never actually breaks a
-                    // tie today — it's a defensive tie-breaker (oldest-created first)
-                    // in case that uniqueness guarantee ever changes.
-                    .min_by_key(|(_, d)| (d.last_touched_seq, d.seq))
-                    .map(|(id, _)| id.clone())
-            {
-                self.plan_drafts.remove(&evict_id);
-            }
-
-            let seq = self.next_draft_seq;
-            self.next_draft_seq += 1;
-            self.plan_drafts.insert(
-                target_id.clone(),
-                PlanDraft {
-                    id: target_id.clone(),
-                    seq,
-                    // Creation counts as the first touch.
-                    last_touched_seq: seq,
-                    tasks: Vec::new(),
-                    agents: Vec::new(),
-                    card_id: None,
-                },
-            );
+            self.insert_new_plan_draft(&target_id, Vec::new(), None);
         } else {
             let touch_seq = self.next_draft_seq;
             self.next_draft_seq += 1;
@@ -985,6 +957,132 @@ impl DagEngine {
     pub fn discard_plan_draft(&mut self, plan_id: &str) -> Result<String, String> {
         self.plan_drafts.remove(plan_id);
         Ok(serde_json::json!({ "discarded": true }).to_string())
+    }
+
+    pub fn has_plan_draft(&self, plan_id: &str) -> bool {
+        self.plan_drafts.contains_key(plan_id)
+    }
+
+    pub fn load_plan_draft(
+        &mut self,
+        plan_id: &str,
+        tasks_json: &str,
+        card_id: Option<&str>,
+    ) -> Result<String, String> {
+        if plan_id.trim().is_empty() {
+            return Err("plan id must not be empty — cannot load a plan for editing".into());
+        }
+        if self.plan_drafts.contains_key(plan_id) {
+            return Err(format!(
+                "plan draft '{plan_id}' is already in memory — edit it directly; reloading the saved plan would discard unsaved edits"
+            ));
+        }
+
+        let mut tasks: Vec<WorkflowTaskInput> =
+            serde_json::from_str(tasks_json).map_err(|e| format!("invalid tasks JSON: {e}"))?;
+        if tasks.is_empty() {
+            return Err(format!(
+                "plan '{plan_id}' has no tasks — the plan cannot be loaded for editing"
+            ));
+        }
+        if tasks.len() > MAX_TASKS_PER_DRAFT {
+            return Err(format!(
+                "plan '{plan_id}' has {} tasks, more than the maximum {MAX_TASKS_PER_DRAFT} — the plan cannot be loaded for editing",
+                tasks.len()
+            ));
+        }
+        for (index, task) in tasks.iter().enumerate() {
+            if let Some(&dep) = task.depends_on.iter().find(|&&dep| dep >= index) {
+                return Err(format!(
+                    "plan '{plan_id}' task {index} has depends_on {dep}, which is not an earlier task (every dependency must be less than its task's index) — the plan cannot be loaded for editing"
+                ));
+            }
+        }
+
+        for task in tasks.iter_mut() {
+            task.card_id = normalize_card_id(task.card_id.as_deref());
+        }
+        let draft_card =
+            normalize_card_id(card_id).or_else(|| tasks.iter().find_map(|t| t.card_id.clone()));
+        if let Some(draft_card) = &draft_card {
+            for (index, task) in tasks.iter().enumerate() {
+                if let Some(task_card) = &task.card_id
+                    && task_card != draft_card
+                {
+                    return Err(format!(
+                        "plan '{plan_id}' task {index} is bound to card {task_card} but the plan is bound to card {draft_card} — the plan cannot be loaded for editing"
+                    ));
+                }
+            }
+        }
+
+        self.insert_new_plan_draft(plan_id, tasks, draft_card);
+        let draft = &self.plan_drafts[plan_id];
+        let message = format!(
+            "loaded {} tasks into plan draft '{plan_id}'",
+            draft.tasks.len()
+        );
+        Ok(render_plan_draft_result(draft, "load", &message, None))
+    }
+
+    pub fn edit_plan_draft(&mut self, plan_id: &str, edit_json: &str) -> Result<String, String> {
+        let edit: PlanEdit =
+            serde_json::from_str(edit_json).map_err(|e| format!("invalid edit JSON: {e}"))?;
+        let draft = self.plan_drafts.get_mut(plan_id).ok_or_else(|| {
+            format!(
+                "plan draft '{plan_id}' not found — start one with plan_task or load a saved plan first"
+            )
+        })?;
+
+        let operation = edit.operation.as_str();
+        let (message, shown) = match operation {
+            "view" => edit_view(plan_id, draft, &edit)?,
+            "update" => edit_update(plan_id, draft, &edit)?,
+            "insert" => edit_insert(plan_id, draft, &edit)?,
+            "remove" => edit_remove(plan_id, draft, &edit)?,
+            other => {
+                return Err(format!(
+                    "plan draft '{plan_id}': unknown edit operation '{other}' (expected one of: view, update, insert, remove)"
+                ));
+            }
+        };
+
+        draft.last_touched_seq = self.next_draft_seq;
+        self.next_draft_seq += 1;
+        Ok(render_plan_draft_result(draft, operation, &message, shown))
+    }
+
+    fn insert_new_plan_draft(
+        &mut self,
+        plan_id: &str,
+        tasks: Vec<WorkflowTaskInput>,
+        card_id: Option<String>,
+    ) {
+        if self.plan_drafts.len() >= MAX_PLAN_DRAFTS
+            && let Some(evict_id) = self
+                .plan_drafts
+                .iter()
+                // `last_touched_seq` is globally unique today; `seq` is a defensive tie-breaker.
+                .min_by_key(|(_, d)| (d.last_touched_seq, d.seq))
+                .map(|(id, _)| id.clone())
+        {
+            self.plan_drafts.remove(&evict_id);
+        }
+
+        let seq = self.next_draft_seq;
+        self.next_draft_seq += 1;
+        let agents = tasks.iter().map(|t| t.agent.clone()).collect();
+        self.plan_drafts.insert(
+            plan_id.to_string(),
+            PlanDraft {
+                id: plan_id.to_string(),
+                seq,
+                last_touched_seq: seq,
+                tasks,
+                agents,
+                card_id,
+            },
+        );
     }
 
     fn update_workflow_status(&mut self, task_id: &str) -> Option<WorkflowStatus> {
@@ -1129,6 +1227,436 @@ impl DagEngine {
         serde_json::to_string(result)
             .unwrap_or_else(|_| r#"{"notifications":[],"delete_session":null}"#.to_string())
     }
+}
+
+const PLAN_PROMPT_PREVIEW_CHARS: usize = 200;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanEdit {
+    operation: String,
+    index: Option<usize>,
+    agent: Option<String>,
+    prompt: Option<String>,
+    model: Option<String>,
+    depends_on: Option<Vec<usize>>,
+    old_text: Option<String>,
+    new_text: Option<String>,
+}
+
+impl PlanEdit {
+    fn supplied_fields(&self) -> Vec<&'static str> {
+        [
+            ("index", self.index.is_some()),
+            ("agent", self.agent.is_some()),
+            ("prompt", self.prompt.is_some()),
+            ("model", self.model.is_some()),
+            ("depends_on", self.depends_on.is_some()),
+            ("old_text", self.old_text.is_some()),
+            ("new_text", self.new_text.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, present)| present.then_some(name))
+        .collect()
+    }
+
+    fn check_applicable(&self, plan_id: &str, allowed: &[&str]) -> Result<(), String> {
+        if let Some(field) = self
+            .supplied_fields()
+            .into_iter()
+            .find(|f| !allowed.contains(f))
+        {
+            return Err(format!(
+                "plan draft '{plan_id}': field '{field}' does not apply to operation '{}' (allowed fields: {})",
+                self.operation,
+                allowed.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_index(&self, plan_id: &str) -> Result<usize, String> {
+        self.index.ok_or_else(|| {
+            format!(
+                "plan draft '{plan_id}': operation '{}' requires 'index'",
+                self.operation
+            )
+        })
+    }
+}
+
+fn check_existing_index(
+    plan_id: &str,
+    operation: &str,
+    index: usize,
+    task_count: usize,
+) -> Result<(), String> {
+    if task_count == 0 {
+        return Err(format!(
+            "plan draft '{plan_id}': index {index} is out of range for operation '{operation}' (the draft has no tasks)"
+        ));
+    }
+    if index >= task_count {
+        return Err(format!(
+            "plan draft '{plan_id}': index {index} is out of range for operation '{operation}' (valid: 0..={}, the draft has {task_count} tasks)",
+            task_count - 1
+        ));
+    }
+    Ok(())
+}
+
+fn check_backward_deps(plan_id: &str, index: usize, deps: &[usize]) -> Result<(), String> {
+    if let Some(&dep) = deps.iter().find(|&&dep| dep >= index) {
+        if index == 0 {
+            return Err(format!(
+                "plan draft '{plan_id}': task 0 cannot have depends_on {dep} — the first task cannot depend on any task"
+            ));
+        }
+        return Err(format!(
+            "plan draft '{plan_id}': task {index} cannot have depends_on {dep} — a task may only depend on earlier tasks (valid: 0..={})",
+            index - 1
+        ));
+    }
+    Ok(())
+}
+
+fn check_not_blank(plan_id: &str, field: &str, index: usize, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!(
+            "plan draft '{plan_id}': {field} of task {index} must not be empty"
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_model(model: &str) -> Option<String> {
+    (!model.trim().is_empty()).then(|| model.to_string())
+}
+
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    haystack
+        .char_indices()
+        .filter(|(i, _)| haystack[*i..].starts_with(needle))
+        .count()
+}
+
+fn shift_deps_for_insert(deps: &[usize], inserted_at: usize) -> Vec<usize> {
+    deps.iter()
+        .map(|&d| if d >= inserted_at { d + 1 } else { d })
+        .collect()
+}
+
+fn shift_deps_for_remove(deps: &[usize], removed_at: usize) -> Vec<usize> {
+    deps.iter()
+        .map(|&d| if d > removed_at { d - 1 } else { d })
+        .collect()
+}
+
+fn dependents_of(tasks: &[WorkflowTaskInput], index: usize) -> Vec<usize> {
+    tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.depends_on.contains(&index))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn format_index_shift(from_start: usize, from_end: usize, to_start: usize) -> String {
+    let to_end = to_start + (from_end - from_start);
+    if from_start == from_end {
+        format!("former index {from_start} is now {to_start}")
+    } else {
+        format!("former indices {from_start}..{from_end} are now {to_start}..{to_end}")
+    }
+}
+
+fn edit_view(
+    plan_id: &str,
+    draft: &PlanDraft,
+    edit: &PlanEdit,
+) -> Result<(String, Option<usize>), String> {
+    edit.check_applicable(plan_id, &["index"])?;
+    let task_count = draft.tasks.len();
+    match edit.index {
+        Some(index) => {
+            check_existing_index(plan_id, "view", index, task_count)?;
+            Ok((
+                format!(
+                    "plan draft '{plan_id}' has {task_count} tasks; task {index} shown in full"
+                ),
+                Some(index),
+            ))
+        }
+        None => Ok((
+            format!("plan draft '{plan_id}' has {task_count} tasks"),
+            None,
+        )),
+    }
+}
+
+fn edit_update(
+    plan_id: &str,
+    draft: &mut PlanDraft,
+    edit: &PlanEdit,
+) -> Result<(String, Option<usize>), String> {
+    edit.check_applicable(
+        plan_id,
+        &[
+            "index",
+            "agent",
+            "prompt",
+            "model",
+            "depends_on",
+            "old_text",
+            "new_text",
+        ],
+    )?;
+    let index = edit.require_index(plan_id)?;
+    check_existing_index(plan_id, "update", index, draft.tasks.len())?;
+
+    if edit.agent.is_none()
+        && edit.prompt.is_none()
+        && edit.old_text.is_none()
+        && edit.new_text.is_none()
+        && edit.model.is_none()
+        && edit.depends_on.is_none()
+    {
+        return Err(format!(
+            "plan draft '{plan_id}': update of task {index} supplies no changes — provide at least one of agent, prompt, old_text+new_text, model, depends_on"
+        ));
+    }
+    if edit.prompt.is_some() && (edit.old_text.is_some() || edit.new_text.is_some()) {
+        return Err(format!(
+            "plan draft '{plan_id}': update of task {index} cannot combine 'prompt' with 'old_text'/'new_text' — use either a full prompt replacement or a find/replace"
+        ));
+    }
+
+    let mut task = draft.tasks[index].clone();
+    let mut changed: Vec<&str> = Vec::new();
+
+    if let Some(agent) = &edit.agent {
+        check_not_blank(plan_id, "agent", index, agent)?;
+        task.agent = agent.clone();
+        changed.push("agent");
+    }
+
+    match (&edit.old_text, &edit.new_text) {
+        (Some(old_text), Some(new_text)) => {
+            if old_text.is_empty() {
+                return Err(format!(
+                    "plan draft '{plan_id}': update of task {index} has an empty 'old_text' — it must be a non-empty excerpt of the current prompt"
+                ));
+            }
+            match count_occurrences(&task.prompt, old_text) {
+                0 => {
+                    return Err(format!(
+                        "plan draft '{plan_id}': old_text was not found in the prompt of task {index} — view the task to copy the exact text"
+                    ));
+                }
+                1 => {}
+                count => {
+                    return Err(format!(
+                        "plan draft '{plan_id}': old_text occurs {count} times in the prompt of task {index}; it must occur exactly once — include more surrounding text"
+                    ));
+                }
+            }
+            task.prompt = task.prompt.replacen(old_text.as_str(), new_text, 1);
+            check_not_blank(plan_id, "prompt", index, &task.prompt)?;
+            changed.push("prompt");
+        }
+        (Some(_), None) => {
+            return Err(format!(
+                "plan draft '{plan_id}': update of task {index} supplies 'old_text' without 'new_text' — both are required for find/replace (new_text may be empty to delete)"
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(format!(
+                "plan draft '{plan_id}': update of task {index} supplies 'new_text' without 'old_text' — both are required for find/replace"
+            ));
+        }
+        (None, None) => {}
+    }
+
+    if let Some(prompt) = &edit.prompt {
+        check_not_blank(plan_id, "prompt", index, prompt)?;
+        task.prompt = prompt.clone();
+        changed.push("prompt");
+    }
+
+    if let Some(model) = &edit.model {
+        task.model = normalize_model(model);
+        changed.push(if task.model.is_some() {
+            "model"
+        } else {
+            "model (cleared)"
+        });
+    }
+
+    if let Some(deps) = &edit.depends_on {
+        check_backward_deps(plan_id, index, deps)?;
+        task.depends_on = deps.clone();
+        changed.push("depends_on");
+    }
+
+    draft.agents[index] = task.agent.clone();
+    draft.tasks[index] = task;
+    Ok((
+        format!(
+            "updated task {index} ({}); no indices shifted",
+            changed.join(", ")
+        ),
+        Some(index),
+    ))
+}
+
+fn edit_insert(
+    plan_id: &str,
+    draft: &mut PlanDraft,
+    edit: &PlanEdit,
+) -> Result<(String, Option<usize>), String> {
+    edit.check_applicable(
+        plan_id,
+        &["index", "agent", "prompt", "model", "depends_on"],
+    )?;
+    let index = edit.require_index(plan_id)?;
+    let task_count = draft.tasks.len();
+    if index > task_count {
+        return Err(format!(
+            "plan draft '{plan_id}': index {index} is out of range for operation 'insert' (valid: 0..={task_count}; {task_count} appends at the end)"
+        ));
+    }
+    if task_count >= MAX_TASKS_PER_DRAFT {
+        return Err(format!(
+            "plan draft '{plan_id}' already has the maximum {MAX_TASKS_PER_DRAFT} tasks"
+        ));
+    }
+    let agent = edit
+        .agent
+        .clone()
+        .ok_or_else(|| format!("plan draft '{plan_id}': operation 'insert' requires 'agent'"))?;
+    let prompt = edit
+        .prompt
+        .clone()
+        .ok_or_else(|| format!("plan draft '{plan_id}': operation 'insert' requires 'prompt'"))?;
+    check_not_blank(plan_id, "agent", index, &agent)?;
+    check_not_blank(plan_id, "prompt", index, &prompt)?;
+    let depends_on = edit.depends_on.clone().unwrap_or_default();
+    check_backward_deps(plan_id, index, &depends_on)?;
+
+    for task in draft.tasks.iter_mut() {
+        task.depends_on = shift_deps_for_insert(&task.depends_on, index);
+    }
+    draft.tasks.insert(
+        index,
+        WorkflowTaskInput {
+            agent: agent.clone(),
+            prompt,
+            depends_on,
+            model: edit.model.as_deref().and_then(normalize_model),
+            card_id: None,
+        },
+    );
+    draft.agents.insert(index, agent);
+
+    let message = if index == task_count {
+        format!("inserted task {index} at the end; no indices shifted")
+    } else {
+        format!(
+            "inserted task {index}; {}; depends_on values >= {index} were incremented by 1",
+            format_index_shift(index, task_count - 1, index + 1)
+        )
+    };
+    Ok((message, Some(index)))
+}
+
+fn edit_remove(
+    plan_id: &str,
+    draft: &mut PlanDraft,
+    edit: &PlanEdit,
+) -> Result<(String, Option<usize>), String> {
+    edit.check_applicable(plan_id, &["index"])?;
+    let index = edit.require_index(plan_id)?;
+    let task_count = draft.tasks.len();
+    check_existing_index(plan_id, "remove", index, task_count)?;
+    if task_count == 1 {
+        return Err(format!(
+            "plan draft '{plan_id}': cannot remove task {index} — it is the only task in the draft and a plan needs at least one task"
+        ));
+    }
+    let dependents = dependents_of(&draft.tasks, index);
+    if !dependents.is_empty() {
+        return Err(format!(
+            "plan draft '{plan_id}': cannot remove task {index} — tasks {dependents:?} depend on it; update their depends_on or remove them first"
+        ));
+    }
+
+    draft.tasks.remove(index);
+    draft.agents.remove(index);
+    for task in draft.tasks.iter_mut() {
+        task.depends_on = shift_deps_for_remove(&task.depends_on, index);
+    }
+
+    let message = if index == task_count - 1 {
+        format!("removed task {index} (the last task); no indices shifted")
+    } else {
+        format!(
+            "removed task {index}; {}; depends_on values > {index} were decremented by 1",
+            format_index_shift(index + 1, task_count - 1, index)
+        )
+    };
+    Ok((message, None))
+}
+
+fn render_plan_draft_result(
+    draft: &PlanDraft,
+    operation: &str,
+    message: &str,
+    shown: Option<usize>,
+) -> String {
+    let tasks: Vec<serde_json::Value> = draft
+        .tasks
+        .iter()
+        .enumerate()
+        .map(|(index, t)| {
+            let mut entry = serde_json::json!({
+                "index": index,
+                "agent": t.agent,
+                "depends_on": t.depends_on,
+                "prompt_chars": t.prompt.chars().count(),
+                "prompt_preview": t.prompt.chars().take(PLAN_PROMPT_PREVIEW_CHARS).collect::<String>(),
+            });
+            if let Some(model) = &t.model {
+                entry["model"] = serde_json::Value::String(model.clone());
+            }
+            entry
+        })
+        .collect();
+
+    let mut result = serde_json::json!({
+        "plan_id": draft.id,
+        "operation": operation,
+        "task_count": draft.tasks.len(),
+        "message": message,
+        "tasks": tasks,
+    });
+    if let Some(card_id) = &draft.card_id {
+        result["card_id"] = serde_json::Value::String(card_id.clone());
+    }
+    if let Some(index) = shown
+        && let Some(t) = draft.tasks.get(index)
+    {
+        let mut task = serde_json::json!({
+            "index": index,
+            "agent": t.agent,
+            "depends_on": t.depends_on,
+            "prompt": t.prompt,
+        });
+        if let Some(model) = &t.model {
+            task["model"] = serde_json::Value::String(model.clone());
+        }
+        result["task"] = task;
+    }
+    result.to_string()
 }
 
 #[cfg(test)]
@@ -3492,5 +4020,898 @@ mod tests {
         assert!(!dag.get_workflow_snapshot(wf_id).contains("card_id"));
         assert!(!dag.get_task(task_id).contains("card_id"));
         assert!(!dag.list_workflow_summaries().contains("card_id"));
+    }
+
+    fn load(
+        dag: &mut DagEngine,
+        plan_id: &str,
+        tasks: serde_json::Value,
+        card_id: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        dag.load_plan_draft(plan_id, &tasks.to_string(), card_id)
+            .map(|raw| serde_json::from_str(&raw).unwrap())
+    }
+
+    fn edit(
+        dag: &mut DagEngine,
+        plan_id: &str,
+        edit: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        dag.edit_plan_draft(plan_id, &edit.to_string())
+            .map(|raw| serde_json::from_str(&raw).unwrap())
+    }
+
+    fn readback(dag: &DagEngine, plan_id: &str) -> Vec<serde_json::Value> {
+        serde_json::from_str(&dag.get_plan_draft(plan_id).unwrap()).unwrap()
+    }
+
+    fn deps_of(tasks: &[serde_json::Value]) -> Vec<Vec<u64>> {
+        tasks
+            .iter()
+            .map(|t| {
+                t["depends_on"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|d| d.as_u64().unwrap())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn agents_of(dag: &DagEngine, plan_id: &str) -> Vec<String> {
+        dag.plan_drafts[plan_id].agents.clone()
+    }
+
+    fn three_task_plan() -> serde_json::Value {
+        serde_json::json!([
+            {"agent": "explorer", "prompt": "explore", "depends_on": [], "model": "anthropic/x"},
+            {"agent": "builder", "prompt": "build it", "depends_on": [0]},
+            {"agent": "consultant", "prompt": "review", "depends_on": [0, 1]}
+        ])
+    }
+
+    fn fill_drafts_via_append(dag: &mut DagEngine) -> Vec<String> {
+        (0..MAX_PLAN_DRAFTS)
+            .map(|i| {
+                append(
+                    dag,
+                    serde_json::json!({"agent": "a", "prompt": format!("p{i}")}),
+                    None,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plan_draft_load_round_trips_through_get_plan_draft() {
+        let mut dag = DagEngine::new();
+        let tasks = three_task_plan();
+        let resp = load(&mut dag, "p1", tasks.clone(), None).unwrap();
+        assert_eq!(resp["operation"], "load");
+        assert_eq!(resp["task_count"], 3);
+        assert!(resp.get("card_id").is_none());
+        assert!(resp.get("task").is_none());
+        assert!(dag.has_plan_draft("p1"));
+        assert_eq!(
+            serde_json::Value::Array(readback(&dag, "p1")),
+            tasks,
+            "model omission must survive"
+        );
+        assert_eq!(agents_of(&dag, "p1"), ["explorer", "builder", "consultant"]);
+
+        let carded = serde_json::json!([
+            {"agent": "a", "prompt": "p0", "depends_on": [], "card_id": "CARD-1"},
+            {"agent": "b", "prompt": "p1", "depends_on": [0], "card_id": "CARD-1"}
+        ]);
+        let resp = load(&mut dag, "p2", carded.clone(), None).unwrap();
+        assert_eq!(resp["card_id"], "CARD-1");
+        assert_eq!(serde_json::Value::Array(readback(&dag, "p2")), carded);
+    }
+
+    #[test]
+    fn plan_draft_load_rejects_existing_draft() {
+        let mut dag = DagEngine::new();
+        load(&mut dag, "p", three_task_plan(), None).unwrap();
+        edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "update", "index": 0, "prompt": "unsaved"}),
+        )
+        .unwrap();
+        let err = load(&mut dag, "p", three_task_plan(), None).unwrap_err();
+        assert!(err.contains("already in memory"), "unexpected: {err}");
+        assert_eq!(readback(&dag, "p")[0]["prompt"], "unsaved");
+    }
+
+    #[test]
+    fn plan_draft_load_rejects_invalid_lists_without_creating_a_draft() {
+        let mut dag = DagEngine::new();
+        let over_cap: Vec<serde_json::Value> = (0..=MAX_TASKS_PER_DRAFT)
+            .map(|i| serde_json::json!({"agent": "a", "prompt": format!("p{i}")}))
+            .collect();
+        let cases = [
+            (serde_json::json!([]), "no tasks"),
+            (
+                serde_json::json!([{"agent": "a", "prompt": "p0"}, {"agent": "a", "prompt": "p1", "depends_on": [2]}, {"agent": "a", "prompt": "p2"}]),
+                "task 1 has depends_on 2",
+            ),
+            (
+                serde_json::json!([{"agent": "a", "prompt": "p0", "depends_on": [0]}]),
+                "task 0 has depends_on 0",
+            ),
+            (serde_json::Value::Array(over_cap), "more than the maximum"),
+            (serde_json::json!({"not": "a list"}), "invalid tasks JSON"),
+        ];
+        for (tasks, expected) in cases {
+            let err = load(&mut dag, "p", tasks, None).unwrap_err();
+            assert!(err.contains(expected), "expected '{expected}' in: {err}");
+            assert!(!dag.has_plan_draft("p"));
+        }
+        let err = load(&mut dag, "  ", three_task_plan(), None).unwrap_err();
+        assert!(err.contains("must not be empty"), "unexpected: {err}");
+        assert!(dag.plan_drafts.is_empty());
+    }
+
+    #[test]
+    fn plan_draft_load_card_binding() {
+        let mut dag = DagEngine::new();
+        let plain = serde_json::json!([{"agent": "a", "prompt": "p0"}]);
+
+        load(&mut dag, "arg", plain.clone(), Some("CARD-A")).unwrap();
+        assert_eq!(dag.get_plan_card_id("arg").as_deref(), Some("CARD-A"));
+        assert_eq!(readback(&dag, "arg")[0]["card_id"], "CARD-A");
+
+        let first = serde_json::json!([
+            {"agent": "a", "prompt": "p0"},
+            {"agent": "a", "prompt": "p1", "card_id": " CARD-T "}
+        ]);
+        load(&mut dag, "first", first, None).unwrap();
+        assert_eq!(dag.get_plan_card_id("first").as_deref(), Some("CARD-T"));
+
+        let conflicting = serde_json::json!([
+            {"agent": "a", "prompt": "p0", "card_id": "CARD-1"},
+            {"agent": "a", "prompt": "p1", "card_id": "CARD-2"}
+        ]);
+        let err = load(&mut dag, "c1", conflicting, None).unwrap_err();
+        assert!(
+            err.contains("task 1 is bound to card CARD-2 but the plan is bound to card CARD-1"),
+            "unexpected: {err}"
+        );
+        assert!(!dag.has_plan_draft("c1"));
+
+        let err = load(
+            &mut dag,
+            "c2",
+            serde_json::json!([{"agent": "a", "prompt": "p0", "card_id": "CARD-1"}]),
+            Some("CARD-9"),
+        )
+        .unwrap_err();
+        assert!(err.contains("card CARD-9"), "unexpected: {err}");
+
+        let resp = load(
+            &mut dag,
+            "blank",
+            serde_json::json!([{"agent": "a", "prompt": "p0", "card_id": "  "}]),
+            Some("   "),
+        )
+        .unwrap();
+        assert!(resp.get("card_id").is_none());
+        assert_eq!(dag.get_plan_card_id("blank"), None);
+        assert!(!dag.get_plan_draft("blank").unwrap().contains("card_id"));
+    }
+
+    #[test]
+    fn plan_draft_load_participates_in_lru_eviction() {
+        let mut dag = DagEngine::new();
+        let ids = fill_drafts_via_append(&mut dag);
+        load(&mut dag, "loaded", three_task_plan(), None).unwrap();
+        assert_eq!(dag.plan_drafts.len(), MAX_PLAN_DRAFTS);
+        assert!(!dag.has_plan_draft(&ids[0]));
+        assert!(dag.has_plan_draft(&ids[1]));
+        assert!(dag.has_plan_draft("loaded"));
+    }
+
+    #[test]
+    fn plan_edit_view_listing_shape() {
+        let mut dag = DagEngine::new();
+        load(&mut dag, "p", three_task_plan(), Some("CARD-1")).unwrap();
+        let resp = edit(&mut dag, "p", serde_json::json!({"operation": "view"})).unwrap();
+        assert_eq!(resp["plan_id"], "p");
+        assert_eq!(resp["operation"], "view");
+        assert_eq!(resp["task_count"], 3);
+        assert_eq!(resp["card_id"], "CARD-1");
+        assert!(resp["message"].as_str().unwrap().contains("3 tasks"));
+        assert!(resp.get("task").is_none());
+        let tasks = resp["tasks"].as_array().unwrap();
+        assert_eq!(
+            tasks[0],
+            serde_json::json!({
+                "index": 0, "agent": "explorer", "model": "anthropic/x",
+                "depends_on": [], "prompt_chars": 7, "prompt_preview": "explore"
+            })
+        );
+        assert!(tasks[1].get("model").is_none());
+        assert_eq!(tasks[2]["depends_on"], serde_json::json!([0, 1]));
+    }
+
+    #[test]
+    fn plan_edit_view_preview_truncates_on_char_boundaries() {
+        let mut dag = DagEngine::new();
+        let prompt: String = "é漢🙂".chars().cycle().take(300).collect();
+        load(
+            &mut dag,
+            "p",
+            serde_json::json!([{"agent": "a", "prompt": prompt}]),
+            None,
+        )
+        .unwrap();
+        let resp = edit(&mut dag, "p", serde_json::json!({"operation": "view"})).unwrap();
+        let entry = &resp["tasks"][0];
+        assert_eq!(entry["prompt_chars"], 300);
+        let preview = entry["prompt_preview"].as_str().unwrap();
+        assert_eq!(preview.chars().count(), 200);
+        assert!(prompt.starts_with(preview));
+
+        let resp = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "view", "index": 0}),
+        )
+        .unwrap();
+        assert_eq!(resp["task"]["prompt"], prompt.as_str());
+        assert_eq!(resp["task"]["index"], 0);
+    }
+
+    #[test]
+    fn plan_edit_view_rejects_out_of_range_and_extra_fields() {
+        let mut dag = DagEngine::new();
+        load(&mut dag, "p", three_task_plan(), None).unwrap();
+        let err = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "view", "index": 3}),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("index 3 is out of range for operation 'view' (valid: 0..=2"),
+            "unexpected: {err}"
+        );
+        let err = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "view", "agent": "x"}),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("field 'agent' does not apply to operation 'view'"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn plan_edit_view_does_not_mutate_but_refreshes_lru() {
+        let mut dag = DagEngine::new();
+        let ids = fill_drafts_via_append(&mut dag);
+        let before = dag.get_plan_draft(&ids[0]).unwrap();
+        edit(&mut dag, &ids[0], serde_json::json!({"operation": "view"})).unwrap();
+        assert_eq!(dag.get_plan_draft(&ids[0]).unwrap(), before);
+
+        append(
+            &mut dag,
+            serde_json::json!({"agent": "a", "prompt": "overflow"}),
+            None,
+        );
+        assert!(dag.has_plan_draft(&ids[0]));
+        assert!(!dag.has_plan_draft(&ids[1]));
+    }
+
+    #[test]
+    fn plan_edit_update_each_field_alone() {
+        let mut dag = DagEngine::new();
+        load(&mut dag, "p", three_task_plan(), None).unwrap();
+        let original = readback(&dag, "p");
+
+        let resp = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "update", "index": 1, "agent": "debugger"}),
+        )
+        .unwrap();
+        assert_eq!(resp["task"]["agent"], "debugger");
+        let mut expected = original.clone();
+        expected[1]["agent"] = "debugger".into();
+        assert_eq!(readback(&dag, "p"), expected);
+        assert_eq!(agents_of(&dag, "p"), ["explorer", "debugger", "consultant"]);
+
+        edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "update", "index": 1, "prompt": "new prompt"}),
+        )
+        .unwrap();
+        expected[1]["prompt"] = "new prompt".into();
+        assert_eq!(readback(&dag, "p"), expected);
+
+        edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "update", "index": 1, "model": "openai/y"}),
+        )
+        .unwrap();
+        expected[1]["model"] = "openai/y".into();
+        assert_eq!(readback(&dag, "p"), expected);
+
+        edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "update", "index": 0, "model": " "}),
+        )
+        .unwrap();
+        expected[0].as_object_mut().unwrap().remove("model");
+        assert_eq!(readback(&dag, "p"), expected);
+
+        let resp = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "update", "index": 2, "depends_on": [1]}),
+        )
+        .unwrap();
+        assert_eq!(resp["task"]["depends_on"], serde_json::json!([1]));
+        expected[2]["depends_on"] = serde_json::json!([1]);
+        assert_eq!(readback(&dag, "p"), expected);
+    }
+
+    #[test]
+    fn plan_edit_update_find_replace() {
+        let mut dag = DagEngine::new();
+        load(
+            &mut dag,
+            "p",
+            serde_json::json!([{"agent": "a", "prompt": "fix the bug in foo, then test foo"}]),
+            None,
+        )
+        .unwrap();
+
+        let err = edit(&mut dag, "p", serde_json::json!({"operation": "update", "index": 0, "old_text": "foo", "new_text": "bar"})).unwrap_err();
+        assert!(
+            err.contains("old_text occurs 2 times in the prompt of task 0"),
+            "unexpected: {err}"
+        );
+        let err = edit(&mut dag, "p", serde_json::json!({"operation": "update", "index": 0, "old_text": "nope", "new_text": "bar"})).unwrap_err();
+        assert!(err.contains("old_text was not found"), "unexpected: {err}");
+        let err = edit(&mut dag, "p", serde_json::json!({"operation": "update", "index": 0, "old_text": "", "new_text": "bar"})).unwrap_err();
+        assert!(err.contains("empty 'old_text'"), "unexpected: {err}");
+
+        edit(&mut dag, "p", serde_json::json!({"operation": "update", "index": 0, "old_text": "bug in foo", "new_text": "bug in baz"})).unwrap();
+        assert_eq!(
+            readback(&dag, "p")[0]["prompt"],
+            "fix the bug in baz, then test foo"
+        );
+        edit(&mut dag, "p", serde_json::json!({"operation": "update", "index": 0, "old_text": ", then test foo", "new_text": ""})).unwrap();
+        assert_eq!(readback(&dag, "p")[0]["prompt"], "fix the bug in baz");
+
+        let err = edit(&mut dag, "p", serde_json::json!({"operation": "update", "index": 0, "old_text": "fix the bug in baz", "new_text": "  "})).unwrap_err();
+        assert!(
+            err.contains("prompt of task 0 must not be empty"),
+            "unexpected: {err}"
+        );
+        assert_eq!(readback(&dag, "p")[0]["prompt"], "fix the bug in baz");
+    }
+
+    #[test]
+    fn plan_edit_update_counts_overlapping_matches() {
+        let mut dag = DagEngine::new();
+        load(
+            &mut dag,
+            "p",
+            serde_json::json!([{"agent": "a", "prompt": "aaa"}]),
+            None,
+        )
+        .unwrap();
+        let err = edit(&mut dag, "p", serde_json::json!({"operation": "update", "index": 0, "old_text": "aa", "new_text": "b"})).unwrap_err();
+        assert!(err.contains("occurs 2 times"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn plan_edit_update_rejections_leave_draft_unchanged() {
+        let mut dag = DagEngine::new();
+        load(&mut dag, "p", three_task_plan(), None).unwrap();
+        let before = dag.get_plan_draft("p").unwrap();
+        let agents_before = agents_of(&dag, "p");
+        let cases = [
+            (
+                serde_json::json!({"operation": "update", "index": 1}),
+                "supplies no changes",
+            ),
+            (
+                serde_json::json!({"operation": "update", "index": 1, "prompt": "x", "old_text": "build", "new_text": "y"}),
+                "cannot combine 'prompt'",
+            ),
+            (
+                serde_json::json!({"operation": "update", "index": 1, "old_text": "build"}),
+                "'old_text' without 'new_text'",
+            ),
+            (
+                serde_json::json!({"operation": "update", "index": 1, "new_text": "y"}),
+                "'new_text' without 'old_text'",
+            ),
+            (
+                serde_json::json!({"operation": "update", "index": 1, "agent": "new", "depends_on": [1]}),
+                "task 1 cannot have depends_on 1 — a task may only depend on earlier tasks (valid: 0..=0)",
+            ),
+            (
+                serde_json::json!({"operation": "update", "index": 0, "depends_on": [0]}),
+                "task 0 cannot have depends_on 0",
+            ),
+            (
+                serde_json::json!({"operation": "update", "index": 1, "agent": "  "}),
+                "agent of task 1 must not be empty",
+            ),
+            (
+                serde_json::json!({"operation": "update", "index": 1, "agent": "x", "prompt": ""}),
+                "prompt of task 1 must not be empty",
+            ),
+            (
+                serde_json::json!({"operation": "update", "index": 9, "agent": "x"}),
+                "index 9 is out of range for operation 'update'",
+            ),
+            (
+                serde_json::json!({"operation": "update", "agent": "x"}),
+                "operation 'update' requires 'index'",
+            ),
+        ];
+        for (e, expected) in cases {
+            let err = edit(&mut dag, "p", e).unwrap_err();
+            assert!(err.contains(expected), "expected '{expected}' in: {err}");
+            assert_eq!(dag.get_plan_draft("p").unwrap(), before);
+            assert_eq!(agents_of(&dag, "p"), agents_before);
+        }
+    }
+
+    #[test]
+    fn plan_edit_update_preserves_per_task_card_id() {
+        let mut dag = DagEngine::new();
+        load(
+            &mut dag,
+            "p",
+            serde_json::json!([{"agent": "a", "prompt": "p0", "card_id": "CARD-1"}]),
+            None,
+        )
+        .unwrap();
+        edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "update", "index": 0, "prompt": "changed"}),
+        )
+        .unwrap();
+        assert_eq!(
+            dag.plan_drafts["p"].tasks[0].card_id.as_deref(),
+            Some("CARD-1")
+        );
+        assert_eq!(dag.get_plan_card_id("p").as_deref(), Some("CARD-1"));
+    }
+
+    #[test]
+    fn plan_edit_insert_positions_and_remapping() {
+        let mut dag = DagEngine::new();
+        load(&mut dag, "p", three_task_plan(), None).unwrap();
+
+        let resp = edit(&mut dag, "p", serde_json::json!({"operation": "insert", "index": 0, "agent": "researcher", "prompt": "research"})).unwrap();
+        assert_eq!(resp["task_count"], 4);
+        assert_eq!(resp["task"]["index"], 0);
+        assert!(
+            resp["message"]
+                .as_str()
+                .unwrap()
+                .contains("former indices 0..2 are now 1..3")
+        );
+        let tasks = readback(&dag, "p");
+        assert_eq!(deps_of(&tasks), vec![vec![], vec![], vec![1], vec![1, 2]]);
+        assert_eq!(
+            agents_of(&dag, "p"),
+            ["researcher", "explorer", "builder", "consultant"]
+        );
+
+        edit(&mut dag, "p", serde_json::json!({"operation": "insert", "index": 2, "agent": "vision", "prompt": "look", "depends_on": [1], "model": "openai/v"})).unwrap();
+        let tasks = readback(&dag, "p");
+        assert_eq!(
+            deps_of(&tasks),
+            vec![vec![], vec![], vec![1], vec![1], vec![1, 3]]
+        );
+        assert_eq!(tasks[2]["model"], "openai/v");
+        assert!(tasks[2].get("card_id").is_none());
+
+        let resp = edit(&mut dag, "p", serde_json::json!({"operation": "insert", "index": 5, "agent": "docs-writer", "prompt": "docs", "depends_on": [4]})).unwrap();
+        assert!(
+            resp["message"]
+                .as_str()
+                .unwrap()
+                .contains("at the end; no indices shifted")
+        );
+        let tasks = readback(&dag, "p");
+        assert_eq!(deps_of(&tasks)[5], vec![4]);
+        assert_eq!(
+            agents_of(&dag, "p"),
+            [
+                "researcher",
+                "explorer",
+                "vision",
+                "builder",
+                "consultant",
+                "docs-writer"
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_edit_insert_rejections() {
+        let mut dag = DagEngine::new();
+        load(&mut dag, "p", three_task_plan(), None).unwrap();
+        let before = dag.get_plan_draft("p").unwrap();
+        let cases = [
+            (
+                serde_json::json!({"operation": "insert", "index": 1, "agent": "a", "prompt": "x", "depends_on": [1]}),
+                "task 1 cannot have depends_on 1",
+            ),
+            (
+                serde_json::json!({"operation": "insert", "index": 4, "agent": "a", "prompt": "x"}),
+                "index 4 is out of range for operation 'insert' (valid: 0..=3; 3 appends at the end)",
+            ),
+            (
+                serde_json::json!({"operation": "insert", "index": 1, "prompt": "x"}),
+                "operation 'insert' requires 'agent'",
+            ),
+            (
+                serde_json::json!({"operation": "insert", "index": 1, "agent": "a"}),
+                "operation 'insert' requires 'prompt'",
+            ),
+            (
+                serde_json::json!({"operation": "insert", "index": 1, "agent": "a", "prompt": " "}),
+                "prompt of task 1 must not be empty",
+            ),
+            (
+                serde_json::json!({"operation": "insert", "index": 1, "agent": "a", "prompt": "x", "old_text": "y"}),
+                "field 'old_text' does not apply to operation 'insert'",
+            ),
+            (
+                serde_json::json!({"operation": "insert", "agent": "a", "prompt": "x"}),
+                "operation 'insert' requires 'index'",
+            ),
+        ];
+        for (e, expected) in cases {
+            let err = edit(&mut dag, "p", e).unwrap_err();
+            assert!(err.contains(expected), "expected '{expected}' in: {err}");
+            assert_eq!(dag.get_plan_draft("p").unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn plan_edit_insert_enforces_task_cap() {
+        let mut dag = DagEngine::new();
+        let full: Vec<serde_json::Value> = (0..MAX_TASKS_PER_DRAFT)
+            .map(|i| serde_json::json!({"agent": "a", "prompt": format!("p{i}")}))
+            .collect();
+        load(&mut dag, "p", serde_json::Value::Array(full), None).unwrap();
+        let err = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "insert", "index": 0, "agent": "a", "prompt": "x"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("maximum 64 tasks"), "unexpected: {err}");
+        assert_eq!(dag.plan_drafts["p"].tasks.len(), MAX_TASKS_PER_DRAFT);
+    }
+
+    #[test]
+    fn plan_edit_remove_positions_and_remapping() {
+        let mut dag = DagEngine::new();
+        let plan = serde_json::json!([
+            {"agent": "a0", "prompt": "p0"},
+            {"agent": "a1", "prompt": "p1"},
+            {"agent": "a2", "prompt": "p2", "depends_on": [0]},
+            {"agent": "a3", "prompt": "p3", "depends_on": [0, 2]},
+            {"agent": "a4", "prompt": "p4"}
+        ]);
+        load(&mut dag, "p", plan, None).unwrap();
+
+        let resp = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "remove", "index": 1}),
+        )
+        .unwrap();
+        assert!(resp.get("task").is_none());
+        assert_eq!(
+            resp["message"],
+            "removed task 1; former indices 2..4 are now 1..3; depends_on values > 1 were decremented by 1"
+        );
+        assert_eq!(
+            deps_of(&readback(&dag, "p")),
+            vec![vec![], vec![0], vec![0, 1], vec![]]
+        );
+        assert_eq!(agents_of(&dag, "p"), ["a0", "a2", "a3", "a4"]);
+
+        let resp = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "remove", "index": 3}),
+        )
+        .unwrap();
+        assert!(
+            resp["message"]
+                .as_str()
+                .unwrap()
+                .contains("no indices shifted")
+        );
+        assert_eq!(agents_of(&dag, "p"), ["a0", "a2", "a3"]);
+
+        edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "update", "index": 1, "depends_on": []}),
+        )
+        .unwrap();
+        edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "update", "index": 2, "depends_on": [1]}),
+        )
+        .unwrap();
+        edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "remove", "index": 0}),
+        )
+        .unwrap();
+        assert_eq!(deps_of(&readback(&dag, "p")), vec![vec![], vec![0]]);
+        assert_eq!(agents_of(&dag, "p"), ["a2", "a3"]);
+    }
+
+    #[test]
+    fn plan_edit_remove_rejections() {
+        let mut dag = DagEngine::new();
+        let plan = serde_json::json!([
+            {"agent": "a", "prompt": "p0"},
+            {"agent": "a", "prompt": "p1", "depends_on": [0]},
+            {"agent": "a", "prompt": "p2"},
+            {"agent": "a", "prompt": "p3", "depends_on": [0, 2]}
+        ]);
+        load(&mut dag, "p", plan, None).unwrap();
+        let before = dag.get_plan_draft("p").unwrap();
+
+        let err = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "remove", "index": 0}),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("cannot remove task 0 — tasks [1, 3] depend on it"),
+            "unexpected: {err}"
+        );
+        let err = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "remove", "index": 1, "prompt": "x"}),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(
+                "field 'prompt' does not apply to operation 'remove' (allowed fields: index)"
+            ),
+            "unexpected: {err}"
+        );
+        let err = edit(&mut dag, "p", serde_json::json!({"operation": "remove"})).unwrap_err();
+        assert!(
+            err.contains("operation 'remove' requires 'index'"),
+            "unexpected: {err}"
+        );
+        let err = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "remove", "index": 4}),
+        )
+        .unwrap_err();
+        assert!(err.contains("index 4 is out of range"), "unexpected: {err}");
+        assert_eq!(dag.get_plan_draft("p").unwrap(), before);
+
+        load(
+            &mut dag,
+            "single",
+            serde_json::json!([{"agent": "a", "prompt": "p0"}]),
+            None,
+        )
+        .unwrap();
+        let err = edit(
+            &mut dag,
+            "single",
+            serde_json::json!({"operation": "remove", "index": 0}),
+        )
+        .unwrap_err();
+        assert!(err.contains("only task in the draft"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn plan_edit_rejects_malformed_requests() {
+        let mut dag = DagEngine::new();
+        load(&mut dag, "p", three_task_plan(), None).unwrap();
+
+        let err = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "move", "index": 0}),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unknown edit operation 'move'"),
+            "unexpected: {err}"
+        );
+        let err = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "view", "bogus": 1}),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("invalid edit JSON") && err.contains("bogus"),
+            "unexpected: {err}"
+        );
+        let err = edit(&mut dag, "p", serde_json::json!({"index": 0})).unwrap_err();
+        assert!(err.contains("operation"), "unexpected: {err}");
+        let err = edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "remove", "index": -1}),
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid edit JSON"), "unexpected: {err}");
+        let err = edit(
+            &mut dag,
+            "missing",
+            serde_json::json!({"operation": "view"}),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("plan draft 'missing' not found"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn plan_edit_index_helpers() {
+        assert_eq!(shift_deps_for_insert(&[0, 1, 2, 3], 2), vec![0, 1, 3, 4]);
+        assert_eq!(shift_deps_for_insert(&[0, 1], 2), vec![0, 1]);
+        assert_eq!(shift_deps_for_remove(&[0, 1, 3, 4], 2), vec![0, 1, 2, 3]);
+        assert_eq!(count_occurrences("abab", "ab"), 2);
+        assert_eq!(count_occurrences("aaa", "aa"), 2);
+        assert_eq!(count_occurrences("é漢é", "é"), 2);
+    }
+
+    #[test]
+    fn plan_edit_mixed_sequence_preserves_logical_graph() {
+        type Model = Vec<(String, Vec<String>)>;
+
+        fn observed(dag: &DagEngine) -> Model {
+            let tasks = readback(dag, "g");
+            tasks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let deps = t["depends_on"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|d| {
+                            let d = d.as_u64().unwrap() as usize;
+                            assert!(d < i, "task {i} has non-backward dep {d}");
+                            tasks[d]["prompt"].as_str().unwrap().to_string()
+                        })
+                        .collect();
+                    (t["prompt"].as_str().unwrap().to_string(), deps)
+                })
+                .collect()
+        }
+
+        fn index_of(model: &Model, label: &str) -> usize {
+            model.iter().position(|(l, _)| l == label).unwrap()
+        }
+
+        let mut dag = DagEngine::new();
+        load(
+            &mut dag,
+            "g",
+            serde_json::json!([
+                {"agent": "a", "prompt": "A"},
+                {"agent": "a", "prompt": "B", "depends_on": [0]},
+                {"agent": "a", "prompt": "C", "depends_on": [0]},
+                {"agent": "a", "prompt": "D", "depends_on": [1, 2]},
+                {"agent": "a", "prompt": "E", "depends_on": [3]}
+            ]),
+            None,
+        )
+        .unwrap();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let mut model: Model = vec![
+            ("A".into(), s(&[])),
+            ("B".into(), s(&["A"])),
+            ("C".into(), s(&["A"])),
+            ("D".into(), s(&["B", "C"])),
+            ("E".into(), s(&["D"])),
+        ];
+        assert_eq!(observed(&dag), model);
+
+        enum Step {
+            Insert(usize, &'static str, Vec<&'static str>),
+            Remove(&'static str),
+            Deps(&'static str, Vec<&'static str>),
+        }
+        let steps = vec![
+            Step::Insert(0, "Z", vec![]),
+            Step::Insert(3, "M", vec!["A", "Z"]),
+            Step::Deps("D", vec!["M", "C"]),
+            Step::Remove("B"),
+            Step::Insert(6, "N", vec!["E", "M"]),
+            Step::Deps("N", vec!["M"]),
+            Step::Remove("E"),
+            Step::Insert(1, "Y", vec!["Z"]),
+            Step::Deps("N", vec!["Y", "D"]),
+            Step::Remove("N"),
+        ];
+        for step in steps {
+            match step {
+                Step::Insert(at, label, deps) => {
+                    let dep_idx: Vec<usize> = deps.iter().map(|d| index_of(&model, d)).collect();
+                    edit(&mut dag, "g", serde_json::json!({"operation": "insert", "index": at, "agent": "a", "prompt": label, "depends_on": dep_idx})).unwrap();
+                    model.insert(at, (label.into(), s(&deps)));
+                }
+                Step::Remove(label) => {
+                    let at = index_of(&model, label);
+                    edit(
+                        &mut dag,
+                        "g",
+                        serde_json::json!({"operation": "remove", "index": at}),
+                    )
+                    .unwrap();
+                    model.remove(at);
+                }
+                Step::Deps(label, deps) => {
+                    let at = index_of(&model, label);
+                    let dep_idx: Vec<usize> = deps.iter().map(|d| index_of(&model, d)).collect();
+                    edit(&mut dag, "g", serde_json::json!({"operation": "update", "index": at, "depends_on": dep_idx})).unwrap();
+                    model[at].1 = s(&deps);
+                }
+            }
+            assert_eq!(observed(&dag), model);
+        }
+    }
+
+    #[test]
+    fn plan_edit_end_to_end_output_is_accepted_by_submit_workflow() {
+        let mut dag = DagEngine::new();
+        load(&mut dag, "p", three_task_plan(), Some("CARD-5")).unwrap();
+        edit(&mut dag, "p", serde_json::json!({"operation": "insert", "index": 1, "agent": "researcher", "prompt": "research", "depends_on": [0]})).unwrap();
+        edit(&mut dag, "p", serde_json::json!({"operation": "update", "index": 2, "depends_on": [0, 1], "old_text": "build", "new_text": "implement"})).unwrap();
+        edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "update", "index": 3, "depends_on": [2]}),
+        )
+        .unwrap();
+        edit(
+            &mut dag,
+            "p",
+            serde_json::json!({"operation": "remove", "index": 1}),
+        )
+        .unwrap_err();
+        let draft = dag.get_plan_draft("p").unwrap();
+        let tasks: Vec<serde_json::Value> = serde_json::from_str(&draft).unwrap();
+        assert_eq!(tasks[2]["prompt"], "implement it");
+        assert!(tasks.iter().all(|t| t["card_id"] == "CARD-5"));
+
+        let resp: serde_json::Value =
+            serde_json::from_str(&dag.submit_workflow(&draft).unwrap()).unwrap();
+        assert_eq!(resp["task_ids"].as_array().unwrap().len(), 4);
+        assert_eq!(dag.tick().matches("\"agent\"").count(), 1);
     }
 }

@@ -393,3 +393,151 @@ describe('DagEngine — optional card_id', () => {
     dag.free();
   });
 });
+
+// ─── Plan draft editing ───────────────────────────────────────────────────────
+
+function caught(fn: () => unknown): unknown {
+  try {
+    fn();
+  } catch (e) {
+    return e;
+  }
+  throw new Error('expected the call to throw');
+}
+
+const THREE_PLAN_TASKS = JSON.stringify([
+  { agent: 'explorer', prompt: 'map', depends_on: [] },
+  { agent: 'builder', prompt: 'build the parser', depends_on: [0], model: 'anthropic/x' },
+  { agent: 'consultant', prompt: 'review', depends_on: [1] },
+]);
+
+describe('DagEngine — plan draft editing', () => {
+  it('has_plan_draft reflects plan_task appends, loads and discards', () => {
+    const dag = newDag();
+    expect(dag.has_plan_draft('p')).toBe(false);
+    dag.append_plan_task(JSON.stringify({ agent: 'explorer', prompt: 'x', depends_on: [] }), 'p');
+    expect(dag.has_plan_draft('p')).toBe(true);
+    dag.discard_plan_draft('p');
+    expect(dag.has_plan_draft('p')).toBe(false);
+    dag.load_plan_draft('p', THREE_PLAN_TASKS);
+    expect(dag.has_plan_draft('p')).toBe(true);
+    dag.free();
+  });
+
+  it('load_plan_draft returns the listing, without a card for null/undefined', () => {
+    for (const card of [undefined, null]) {
+      const dag = newDag();
+      const out = JSON.parse(dag.load_plan_draft('p', THREE_PLAN_TASKS, card));
+      expect(out).toEqual({
+        plan_id: 'p',
+        operation: 'load',
+        task_count: 3,
+        message: "loaded 3 tasks into plan draft 'p'",
+        tasks: [
+          { index: 0, agent: 'explorer', depends_on: [], prompt_chars: 3, prompt_preview: 'map' },
+          { index: 1, agent: 'builder', model: 'anthropic/x', depends_on: [0], prompt_chars: 16, prompt_preview: 'build the parser' },
+          { index: 2, agent: 'consultant', depends_on: [1], prompt_chars: 6, prompt_preview: 'review' },
+        ],
+      });
+      expect(dag.get_plan_card_id('p')).toBeFalsy();
+      dag.free();
+    }
+  });
+
+  it('load_plan_draft binds the card and applies it at readback', () => {
+    const dag = newDag();
+    const out = JSON.parse(dag.load_plan_draft('p', THREE_PLAN_TASKS, 'CARD-9'));
+    expect(out.card_id).toBe('CARD-9');
+    expect(dag.get_plan_card_id('p')).toBe('CARD-9');
+    const tasks = JSON.parse(dag.get_plan_draft('p'));
+    expect(tasks.map((t: any) => t.card_id)).toEqual(['CARD-9', 'CARD-9', 'CARD-9']);
+    dag.free();
+  });
+
+  it('load_plan_draft throws strings for an existing draft and a forward dependency', () => {
+    const dag = newDag();
+    dag.load_plan_draft('p', THREE_PLAN_TASKS);
+    const dup = caught(() => dag.load_plan_draft('p', THREE_PLAN_TASKS));
+    expect(typeof dup).toBe('string');
+    expect(dup).toContain("plan draft 'p' is already in memory");
+
+    const fwd = caught(() =>
+      dag.load_plan_draft('q', JSON.stringify([{ agent: 'a', prompt: 'b', depends_on: [0] }])),
+    );
+    expect(typeof fwd).toBe('string');
+    expect(fwd).toContain("plan 'q' task 0 has depends_on 0");
+    expect(dag.has_plan_draft('q')).toBe(false);
+    dag.free();
+  });
+
+  it('edit_plan_draft view returns the listing and optionally one full task', () => {
+    const dag = newDag();
+    dag.load_plan_draft('p', THREE_PLAN_TASKS);
+    const all = JSON.parse(dag.edit_plan_draft('p', JSON.stringify({ operation: 'view' })));
+    expect(all).toMatchObject({ operation: 'view', task_count: 3, message: "plan draft 'p' has 3 tasks" });
+    expect(all).not.toHaveProperty('task');
+    const one = JSON.parse(dag.edit_plan_draft('p', JSON.stringify({ operation: 'view', index: 1 })));
+    expect(one.task).toEqual({ index: 1, agent: 'builder', model: 'anthropic/x', depends_on: [0], prompt: 'build the parser' });
+    dag.free();
+  });
+
+  it('edit_plan_draft update replaces text and clears the model', () => {
+    const dag = newDag();
+    dag.load_plan_draft('p', THREE_PLAN_TASKS);
+    const out = JSON.parse(
+      dag.edit_plan_draft('p', JSON.stringify({ operation: 'update', index: 1, old_text: 'parser', new_text: 'lexer', model: '' })),
+    );
+    expect(out.message).toBe('updated task 1 (prompt, model (cleared)); no indices shifted');
+    expect(out.task).toEqual({ index: 1, agent: 'builder', depends_on: [0], prompt: 'build the lexer' });
+    dag.free();
+  });
+
+  it('edit_plan_draft insert shifts later tasks and remaps depends_on', () => {
+    const dag = newDag();
+    dag.load_plan_draft('p', THREE_PLAN_TASKS);
+    const out = JSON.parse(
+      dag.edit_plan_draft('p', JSON.stringify({ operation: 'insert', index: 1, agent: 'researcher', prompt: 'docs', depends_on: [0] })),
+    );
+    expect(out.message).toBe(
+      'inserted task 1; former indices 1..2 are now 2..3; depends_on values >= 1 were incremented by 1',
+    );
+    expect(out.tasks.map((t: any) => [t.agent, t.depends_on])).toEqual([
+      ['explorer', []],
+      ['researcher', [0]],
+      ['builder', [0]],
+      ['consultant', [2]],
+    ]);
+    dag.free();
+  });
+
+  it('edit_plan_draft remove rejects dependents and otherwise shifts down', () => {
+    const dag = newDag();
+    dag.load_plan_draft('p', THREE_PLAN_TASKS);
+    const blocked = caught(() => dag.edit_plan_draft('p', JSON.stringify({ operation: 'remove', index: 1 })));
+    expect(typeof blocked).toBe('string');
+    expect(blocked).toBe(
+      "plan draft 'p': cannot remove task 1 — tasks [2] depend on it; update their depends_on or remove them first",
+    );
+
+    dag.edit_plan_draft('p', JSON.stringify({ operation: 'update', index: 2, depends_on: [0] }));
+    const out = JSON.parse(dag.edit_plan_draft('p', JSON.stringify({ operation: 'remove', index: 1 })));
+    expect(out.message).toBe('removed task 1; former index 2 is now 1; depends_on values > 1 were decremented by 1');
+    expect(out.tasks.map((t: any) => [t.agent, t.depends_on])).toEqual([
+      ['explorer', []],
+      ['consultant', [0]],
+    ]);
+    dag.free();
+  });
+
+  it('edit_plan_draft throws strings for a missing draft and unknown fields', () => {
+    const dag = newDag();
+    const missing = caught(() => dag.edit_plan_draft('nope', JSON.stringify({ operation: 'view' })));
+    expect(missing).toBe("plan draft 'nope' not found — start one with plan_task or load a saved plan first");
+
+    dag.load_plan_draft('p', THREE_PLAN_TASKS);
+    const unknown = caught(() => dag.edit_plan_draft('p', JSON.stringify({ operation: 'view', plan_id: 'p' })));
+    expect(typeof unknown).toBe('string');
+    expect(unknown).toContain('invalid edit JSON: unknown field `plan_id`');
+    dag.free();
+  });
+});

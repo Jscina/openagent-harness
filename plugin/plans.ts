@@ -23,7 +23,7 @@ function planNotFoundError(planId: string): Error {
   return new Error(`plan artifact not found: ${planId}`);
 }
 
-function isPlanNotFoundError(error: unknown, planId: string): boolean {
+export function isPlanNotFoundError(error: unknown, planId: string): boolean {
   return error instanceof Error && error.message === planNotFoundError(planId).message;
 }
 

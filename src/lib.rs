@@ -176,5 +176,30 @@ mod wasm {
                 .discard_plan_draft(plan_id)
                 .map_err(|e| JsValue::from_str(&e))
         }
+
+        pub fn has_plan_draft(&self, plan_id: &str) -> bool {
+            self.0.has_plan_draft(plan_id)
+        }
+
+        pub fn load_plan_draft(
+            &mut self,
+            plan_id: &str,
+            tasks_json: &str,
+            card_id: Option<String>,
+        ) -> Result<String, JsValue> {
+            self.0
+                .load_plan_draft(plan_id, tasks_json, card_id.as_deref())
+                .map_err(|e| JsValue::from_str(&e))
+        }
+
+        pub fn edit_plan_draft(
+            &mut self,
+            plan_id: &str,
+            edit_json: &str,
+        ) -> Result<String, JsValue> {
+            self.0
+                .edit_plan_draft(plan_id, edit_json)
+                .map_err(|e| JsValue::from_str(&e))
+        }
     }
 }
