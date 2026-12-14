@@ -34,9 +34,9 @@ For planned coding work, the flow is:
 
 1. `orchestrator` delegates planning to `planner`.
 2. `planner` may ask clarifying questions (requires a `question` allow rule in frontmatter `permissions:`), then builds the plan incrementally with `plan_task` (one call per task) and finalizes it with `save_plan`, which persists the artifact under `.opencode/plans`.
-3. `planner` returns a `plan_id` and structured summary.
-4. `orchestrator` asks the user for explicit approval (also requires the `question` allow rule).
-5. On approval, `orchestrator` calls `submit_plan` with `native_dispatch: true`.
+3. `planner` returns a `plan_id` and structured summary. To change a saved plan, `planner` edits it in place with `edit_plan` (one targeted edit per call) and calls `save_plan` again with the same `plan_id`. It rebuilds from scratch only when most tasks would change.
+4. `orchestrator` asks the user for explicit approval (also requires the `question` allow rule). If the user asks for changes, the existing `plan_id` goes back to `planner`, and approval is requested again for the re-saved plan.
+5. On approval, `orchestrator` calls `submit_plan` with `native_dispatch: true`. Each submission starts a new workflow in which every task runs again.
 
 Execution modes:
 
@@ -159,6 +159,8 @@ The `--provider` flag selects which provider's models to install:
 
 An invalid or missing `--provider` value prints the usage text to stderr and exits with code 1. The embedded `agents/*.md` files in the repository always remain Anthropic; provider rewriting happens only at install time on the copies written to `~/.config/opencode/agents/`.
 
+Agent files already in `~/.config/opencode/agents/` are not refreshed when you update the plugin, so `planner` and `orchestrator` keep their old prompts (an older `planner` also lacks the `edit_plan` permission). After updating, run `openagent-harness install --force` (add `--provider ...` if you installed a non-Anthropic provider), then restart OpenCode.
+
 ## Agent system
 
 The checked-in agent markdown files define model defaults in frontmatter. At install time, the `--provider` flag can rewrite these models before they are installed to `~/.config/opencode/agents/`:
@@ -235,12 +237,12 @@ All exposed by the plugin and gated by agent permissions:
 | --- | --- | --- | --- |
 | `memory_card` | required | orchestrator, debugger | Create a new investigation card (active by default; pass `backlog: true` to park an idea). Auto-scaffolds the corpus on first use. |
 | `memory_trace` | required | orchestrator, builder, debugger, consultant | Append a structured entry (finding/ruled-out/hypothesis/next-step) to an active card's trace.md. Append-only, never rewrites. |
-| `memory_context` | optional | all agents (except builder-junior) | Assemble a focused markdown context payload from system/ knowledge and optionally a card (context.md/trace.md/benchmarks.md). Mode: `compact` (headings only, default) or `full` (complete record). Also satisfies the acknowledgement gate for `plan_task`, `submit_plan`, and `submit_workflow`. |
+| `memory_context` | optional | all agents (except builder-junior) | Assemble a focused markdown context payload from system/ knowledge and optionally a card (context.md/trace.md/benchmarks.md). Mode: `compact` (headings only, default) or `full` (complete record). Also satisfies the acknowledgement gate for `plan_task`, `edit_plan`, `submit_plan`, and `submit_workflow`. |
 | `memory_promote` | optional | orchestrator, debugger, consultant | Promote a confirmed finding to durable `system/` knowledge (creates or appends to the target file). With `cardId`, also record a `promoted` entry in benchmarks.md. Never touches trace.md. Omit `cardId` for system-level findings. |
 
 ### Acknowledgement gate
 
-`plan_task`, `submit_plan`, and `submit_workflow` are rejected until the calling session has invoked `memory_context` at least once. This gate:
+`plan_task`, `edit_plan`, `submit_plan`, and `submit_workflow` are rejected until the calling session has invoked `memory_context` at least once. This gate:
 
 - is **per-session** and **in-memory only** (lost on restart)
 - is satisfied by calling `memory_context` with **or without** a `cardId` (either `memory_context({ cardId: "..." })` or `memory_context({})`)
@@ -288,6 +290,7 @@ The preamble is built on-the-fly for each task and never changes the original pr
 When a planner builds a plan via `plan_task` calls and finalizes it with `save_plan`:
 
 - Include `card_id` on every `plan_task` call if a card exists (same value on all calls; omit it entirely if no card).
+- `edit_plan` has no `card_id` parameter. A plan loaded for editing keeps the binding from its artifact, and edits never change it.
 - The plan artifact (`.opencode/plans/{plan_id}.json`) includes an optional top-level `card_id` field.
 - When `submit_plan` loads and submits the plan, the `card_id` is bound to the workflow and all its tasks.
 - Backward compatibility: old plan JSONs without `card_id` still load and execute (no card).
@@ -326,9 +329,10 @@ The following tools are exposed by the plugin to OpenCode agents:
 
 | Tool | Description |
 | --- | --- |
-| `submit_workflow(tasks, card_id?)` | Orchestrator-only, low-level: submit a raw task array directly to the DAG. Each task takes `agent`, `prompt`, `depends_on` (indices), and optional `model` and `card_id`. Optional top-level `card_id` binds the workflow to an investigation card. Requires prior `memory_context` call in this session. |
+| `submit_workflow(tasks, card_id?)` | Orchestrator-only, low-level: submit a raw task array directly to the DAG. Each task takes `agent`, `prompt`, `depends_on` (indices), and optional `model` and `card_id`. Optional top-level `card_id` binds the workflow to an investigation card. The plugin passes the calling session to the engine as `parent_session_id`. Requires prior `memory_context` call in this session. |
 | `plan_task(agent, prompt, depends_on?, model?, plan_id?, card_id?)` | Planner appends one task to an in-progress plan draft; call once per task, threading the returned `plan_id` through subsequent calls. Optional `card_id` (same value on all calls, or omit entirely) binds the plan to a card. Requires prior `memory_context` call in this session. |
 | `save_plan(plan_id, summary, recommendations?)` | Planner finalizes the accumulated plan draft (built via `plan_task`) into a persisted artifact under `.opencode/plans/`. The artifact includes the optional `card_id` if any `plan_task` call provided it. |
+| `edit_plan(plan_id, operation, index?, agent?, prompt?, old_text?, new_text?, model?, depends_on?)` | Planner-only, gated by `memory_context`. Makes one `view`, `update`, `insert` or `remove` per call on the plan's in-memory draft, loading `.opencode/plans/{plan_id}.json` first when no draft is in memory. Every result returns the re-indexed task listing. Edits persist only when `save_plan` is called with the same `plan_id`. |
 | `submit_plan(plan_id, native_dispatch?)` | Orchestrator loads a plan artifact by `plan_id` and submits its tasks to the DAG. The plan's optional `card_id` (if present) is bound to the workflow. Requires prior `memory_context` call in this session. |
 | `harness_state(workflow_id?)` | Query workflow snapshot; lists all workflows if no ID given. Snapshot includes the workflow's `card_id` if set, and each task's `review` when one was submitted. |
 | `harness_dispatch_tasks(workflow_id, timeout_ms?)` | Native dispatch: poll for ready tasks; blocks until at least one is ready, the workflow is terminal, or `timeout_ms` (default 120 s) passes (`status: "timeout"`). Task prompts include the auto-injected `<memory-context>` preamble and, for tasks with dependencies, an `<upstream-results>` block. |
@@ -337,7 +341,7 @@ The following tools are exposed by the plugin to OpenCode agents:
 | `submit_review(task_id, status, summary, findings?)` | Attach structured review feedback to a task. `status` is `approved`, `blocked` or `requested_changes`; a `blocked` review fails a running workflow (see [Review gating](#review-gating)). Reviews sent before the task has finished are held and applied on completion. |
 | `memory_card(cardId)` | Create a new investigation card (required `cardId`; optional `symptom`, `source`, `backlog` args). Auto-scaffolds the corpus on first use. |
 | `memory_trace(cardId, type, body, session?)` | Append a structured entry (finding/ruled-out/hypothesis/next-step) to a card's trace.md. `cardId` is required. |
-| `memory_context(cardId?, mode?, sections?)` | Assemble context from system/ knowledge and optionally a card (cardId is optional; omit for no-card / system-level mode). Also satisfies the acknowledgement gate for `plan_task`, `submit_plan`, and `submit_workflow`. Returns markdown context payload. |
+| `memory_context(cardId?, mode?, sections?)` | Assemble context from system/ knowledge and optionally a card (cardId is optional; omit for no-card / system-level mode). Also satisfies the acknowledgement gate for `plan_task`, `edit_plan`, `submit_plan`, and `submit_workflow`. Returns markdown context payload. |
 | `memory_promote(cardId?, finding, targetPath, impact?, title?, sectionTitle?)` | Promote a finding to durable `system/` knowledge (with `cardId`, also record in card's benchmarks.md). `cardId` is optional; omit for system-level findings. |
 
 ## Development
